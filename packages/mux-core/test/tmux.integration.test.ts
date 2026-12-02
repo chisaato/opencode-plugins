@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
@@ -474,6 +474,89 @@ it.skipIf(absent || process.platform === "win32")("loads explicit tmux.conf only
       ["one", "one", "two"].map((session) => ["-f", config, "new-session", "-d", "-s", session]),
     )
     expect(calls.some((args) => args[0] === "source-file")).toBe(false)
+  } finally {
+    try {
+      const result = await tmux("kill-server")
+      if (result.exitCode !== 0 && !/no server running|No such file or directory/.test(result.stderr)) {
+        throw new Error(`Failed to remove the isolated tmux server: ${result.stderr}`)
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+const zshProbe = spawnSync("sh", ["-c", "command -v zsh"], { encoding: "utf8" })
+const zshBin = zshProbe.status === 0 ? zshProbe.stdout.trim() : ""
+
+it.skipIf(absent || !zshBin || process.platform === "win32")("isolates zsh history to the tmux session across retained shells and new windows without polluting global .zsh_history", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "oc-mux-zsh-hist-"))
+  const socketName = `oc-mux-zsh-${randomUUID()}`
+  const config = join(dir, "tmux.conf")
+  const cwd = join(dir, "workspace")
+  const globalHist = join(dir, ".zsh_history")
+  const run = createCommandRunner()
+  const runner: CommandRunner = (file, args, options) => {
+    if (file !== "tmux" || args[0] !== "-L" || args[1] !== socketName) {
+      throw new Error("Integration tests may only access the isolated tmux server")
+    }
+    return run(file, args[2] === "new-session" ? ["-f", config, ...args] : args, {
+      ...options,
+      env: {
+        ...process.env,
+        ...options?.env,
+        HOME: dir,
+        SHELL: zshBin,
+        XDG_CONFIG_HOME: dir,
+        TMUX_TMPDIR: dir,
+        TMUX: undefined,
+        ZDOTDIR: undefined,
+      },
+    })
+  }
+  const tmux = (...args: string[]) => runner("tmux", ["-L", socketName, ...args])
+
+  try {
+    await mkdir(cwd)
+    await writeFile(globalHist, "global_zsh_entry\n")
+    await writeFile(join(dir, ".zshrc"), [
+      `HISTFILE=${JSON.stringify(globalHist)}`,
+      "HISTSIZE=1000",
+      "SAVEHIST=1000",
+      "setopt SHARE_HISTORY INC_APPEND_HISTORY",
+      'PS1="zsh-mux> "',
+      "",
+    ].join("\n"))
+    await writeFile(config, `set-option -g default-shell ${zshBin}\nset-option -g mouse off\n`)
+
+    const manager = createMuxManager({ backend: { kind: "tmux", socketName }, runner, stateDir: dir, pollIntervalMs: 30 })
+    const { task } = await manager.runBuild({ cwd, name: "zsh-hist", command: "echo mux-ran-cmd", timeoutMs: 5_000 })
+    await vi.waitFor(async () => expect(await manager.captureLogs(task.id)).toContain("zsh-mux>"))
+
+    await manager.sendInput(task.id, "echo pane1-typed; fc -l 1", { enter: true })
+    await vi.waitFor(async () => {
+      const logs = await manager.captureLogs(task.id)
+      expect(logs).toContain("echo mux-ran-cmd")
+      expect(logs).toContain("echo pane1-typed")
+    })
+
+    const win2 = await tmux("new-window", "-d", "-t", `${task.muxSession}:`, "-P", "-F", "#{pane_id}")
+    expect(win2.exitCode).toBe(0)
+    const pane2 = win2.stdout.trim()
+    const client = createMuxClient({ kind: "tmux", socketName }, runner)
+    await vi.waitFor(async () => expect(await client.capturePane(pane2)).toContain("zsh-mux>"))
+    await client.sendKeys(pane2, "echo win2-typed; fc -l 1", true)
+    await vi.waitFor(async () => {
+      const logs = await client.capturePane(pane2)
+      expect(logs).toContain("win2-typed")
+      expect(logs).toContain("echo mux-ran-cmd")
+      expect(logs).toContain("echo pane1-typed")
+    })
+
+    expect(await readFile(globalHist, "utf8")).toBe("global_zsh_entry\n")
+
+    await manager.closeSession({ cwd })
+    expect(await readdir(join(dir, "history"))).toEqual([])
   } finally {
     try {
       const result = await tmux("kill-server")

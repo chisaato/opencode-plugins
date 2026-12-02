@@ -1,8 +1,9 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, join, resolve } from "node:path"
-import type { ManagedTask } from "./types"
+import { zshHistoryRcFiles } from "./backend"
+import type { ManagedTask, SessionHistoryTarget } from "./types"
 
 export function resolveMuxStateDir(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
   return env.OPENCODE_MUX_STATE_DIR || (env.XDG_STATE_HOME
@@ -33,9 +34,50 @@ function checkTask(value: unknown, id: string): value is ManagedTask {
 export function createMuxState(stateDir = resolveMuxStateDir()) {
   const dir = join(stateDir, "tasks")
   const exitDir = resolve(stateDir, "exit")
+  const historyDir = resolve(stateDir, "history")
   const pathFor = (id: string) => {
     if (!isSafeTaskId(id)) throw new Error(`Invalid mux task id: ${id}`)
     return join(dir, `${id}.json`)
+  }
+
+  function sessionHistoryPath(sessionName: string): string {
+    const slug = sessionName.replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 64).replace(/^-+|-+$/g, "") || "session"
+    const hash = createHash("sha256").update(sessionName).digest("hex").slice(0, 12)
+    return join(historyDir, `${slug}-${hash}`)
+  }
+
+  async function prepareSessionHistory(
+    sessionName: string,
+    { reset = false }: { reset?: boolean } = {},
+  ): Promise<SessionHistoryTarget> {
+    const sessionDir = sessionHistoryPath(sessionName)
+    const zshDir = join(sessionDir, "zsh")
+    const target: SessionHistoryTarget = {
+      zshDir,
+      zshHistoryFile: join(sessionDir, "zsh_history"),
+      bashHistoryFile: join(sessionDir, "bash_history"),
+    }
+    if (reset) await rm(sessionDir, { recursive: true, force: true })
+    await mkdir(historyDir, { recursive: true, mode: 0o700 })
+    await mkdir(sessionDir, { recursive: true, mode: 0o700 })
+    await mkdir(zshDir, { recursive: true, mode: 0o700 })
+    const files = zshHistoryRcFiles(target.zshHistoryFile)
+    await Promise.all(Object.entries(files).map(async ([name, content]) => {
+      const dest = join(zshDir, name)
+      if (!reset && await readFile(dest, "utf8").catch(() => undefined) === content) return
+      const temp = join(zshDir, `.${randomUUID()}.tmp`)
+      try {
+        await writeFile(temp, content, { flag: "wx", mode: 0o600 })
+        await rename(temp, dest)
+      } finally {
+        await rm(temp, { force: true })
+      }
+    }))
+    return target
+  }
+
+  async function deleteSessionHistory(sessionName: string): Promise<void> {
+    await rm(sessionHistoryPath(sessionName), { recursive: true, force: true })
   }
 
   function exitFilePrefix(paneId: string, id: string): string {
@@ -119,7 +161,11 @@ export function createMuxState(stateDir = resolveMuxStateDir()) {
     }
   }
 
-  return { stateDir, readTask, writeTask, deleteTask, listTasks, prepareExitFile, readExitCode, deleteExitFile }
+  return {
+    stateDir, readTask, writeTask, deleteTask, listTasks,
+    prepareExitFile, readExitCode, deleteExitFile,
+    prepareSessionHistory, deleteSessionHistory,
+  }
 }
 
 export type MuxState = ReturnType<typeof createMuxState>

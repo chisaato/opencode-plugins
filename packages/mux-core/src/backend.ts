@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process"
 import { assertTmuxConfigTarget, validateTmuxBackendConfig } from "./config"
-import type { CommandRunner, DetectMuxBackendOptions, MuxBackend } from "./types"
+import type { CommandRunner, DetectMuxBackendOptions, MuxBackend, SessionHistoryTarget } from "./types"
 
 /** 执行复用器命令时不经过宿主 shell。 */
 export function createCommandRunner(): CommandRunner {
@@ -47,30 +47,80 @@ export function quotePosixShell(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`
 }
 
-/**
- * 命令在非交互 shell 中执行完后，exec 交互 shell 供人工接管。
- * 通过临时 rc 文件在交互 shell 启动末尾把刚执行的命令注入其历史，
- * 这样在 pane 里按 Up 能调出 mux 执行过的命令。使用 shell 自身的历史
- * API（zsh 的 print -s / bash 的 history -s），避免直接改写 HISTFILE
- * 带来的格式、路径和 SHARE_HISTORY 覆盖问题。其他 shell 走原有 fallback。
- */
-function interactiveShellWithHistory(command: string): string {
-  const zshRcLines = [
-    'unset ZDOTDIR',
-    '[ -r "${HOME}/.zshrc" ] && source "${HOME}/.zshrc"',
+function zdotForwardLines(name: string): string {
+  return [
+    '__oc_mux_wrap_zdot="${ZDOTDIR:-}"',
+    'if [ -n "${__OC_MUX_ORIG_ZDOTDIR:-}" ]; then export ZDOTDIR="$__OC_MUX_ORIG_ZDOTDIR"; else unset ZDOTDIR; fi',
+    `[ -r "\${ZDOTDIR:-$HOME}/${name}" ] && source "\${ZDOTDIR:-$HOME}/${name}"`,
+    'if [ -n "${ZDOTDIR:-}" ] && [ "$ZDOTDIR" != "$__oc_mux_wrap_zdot" ]; then export __OC_MUX_ORIG_ZDOTDIR="$ZDOTDIR"; fi',
+    'export ZDOTDIR="$__oc_mux_wrap_zdot"',
+    'unset __oc_mux_wrap_zdot',
+  ].join("\n") + "\n"
+}
+
+function zshRcLines(zshHistoryFile?: string): string[] {
+  const isolate = zshHistoryFile ? [
+    'typeset +x HISTFILE 2>/dev/null',
+    `HISTFILE=${quotePosixShell(zshHistoryFile)}`,
+    '(( HISTSIZE > 0 )) || HISTSIZE=1000',
+    '(( SAVEHIST > 0 )) || SAVEHIST="$HISTSIZE"',
+    '[[ -o share_history ]] || setopt INC_APPEND_HISTORY 2>/dev/null',
+  ] : [
+    'unset HISTFILE',
+    'SAVEHIST=0',
+    'unsetopt SHARE_HISTORY INC_APPEND_HISTORY INC_APPEND_HISTORY_TIME APPEND_HISTORY 2>/dev/null',
+  ]
+  return [
+    'if [ -n "${__OC_MUX_ORIG_ZDOTDIR:-}" ]; then export ZDOTDIR="$__OC_MUX_ORIG_ZDOTDIR"; else unset ZDOTDIR; fi',
+    'unset __OC_MUX_ORIG_ZDOTDIR',
+    '[ -r "${ZDOTDIR:-$HOME}/.zshrc" ] && source "${ZDOTDIR:-$HOME}/.zshrc"',
+    ...isolate,
     '__oc_mux_inject_history() {',
     '  precmd_functions=(${precmd_functions:#__oc_mux_inject_history})',
     '  unfunction __oc_mux_inject_history 2>/dev/null',
     '  if [ -n "${__OC_HIST_DIR:-}" ]; then rm -rf "$__OC_HIST_DIR"; unset __OC_HIST_DIR; fi',
-    '  if [ -n "${__OC_HIST_CMD:-}" ]; then print -s -- "$__OC_HIST_CMD"; unset __OC_HIST_CMD; fi',
+    '  if [ -n "${__OC_HIST_CMD:-}" ]; then',
+    '    print -s -- "$__OC_HIST_CMD"',
+    ...(zshHistoryFile ? ['    if [ -n "${HISTFILE:-}" ]; then fc -AI 2>/dev/null; fi'] : []),
+    '    unset __OC_HIST_CMD',
+    '  fi',
     '}',
-    'precmd_functions+=(__oc_mux_inject_history)',
+    'if [ -n "${__OC_HIST_CMD:-}" ] || [ -n "${__OC_HIST_DIR:-}" ]; then precmd_functions+=(__oc_mux_inject_history); fi',
   ]
-  const bashRcLines = [
+}
+
+/** 生成隔离 zsh 历史并透传用户原始 ZDOTDIR 配置的 rc 文件内容。 */
+export function zshHistoryRcFiles(zshHistoryFile?: string): Record<".zshenv" | ".zprofile" | ".zshrc" | ".zlogin" | ".zlogout", string> {
+  return {
+    ".zshenv": zdotForwardLines(".zshenv"),
+    ".zprofile": zdotForwardLines(".zprofile"),
+    ".zshrc": `${zshRcLines(zshHistoryFile).join("\n")}\n`,
+    ".zlogin": zdotForwardLines(".zlogin"),
+    ".zlogout": zdotForwardLines(".zlogout"),
+  }
+}
+
+function bashRcLines(bashHistoryFile?: string): string[] {
+  const isolate = bashHistoryFile ? [
+    `export HISTFILE=${quotePosixShell(bashHistoryFile)}`,
+    'HISTSIZE=${HISTSIZE:-1000}',
+    'HISTFILESIZE=${HISTFILESIZE:-1000}',
+    'shopt -s histappend 2>/dev/null',
+    'history -r "$HISTFILE" 2>/dev/null',
+  ] : [
+    'unset HISTFILE',
+    'HISTFILESIZE=0',
+  ]
+  return [
     '[ -r /etc/bash.bashrc ] && . /etc/bash.bashrc',
     '[ -r "${HOME}/.bashrc" ] && . "${HOME}/.bashrc"',
+    ...isolate,
     '__oc_mux_inject_history() {',
-    '  if [ -n "${__OC_HIST_CMD:-}" ]; then history -s -- "$__OC_HIST_CMD"; unset __OC_HIST_CMD; fi',
+    '  if [ -n "${__OC_HIST_CMD:-}" ]; then',
+    '    history -s -- "$__OC_HIST_CMD"',
+    ...(bashHistoryFile ? ['    history -a "$HISTFILE" 2>/dev/null'] : []),
+    '    unset __OC_HIST_CMD',
+    '  fi',
     '  if [ -n "${__OC_HIST_DIR:-}" ]; then rm -rf "$__OC_HIST_DIR"; unset __OC_HIST_DIR; fi',
     '  unset -f __oc_mux_inject_history',
     '}',
@@ -81,19 +131,37 @@ function interactiveShellWithHistory(command: string): string {
     '  PROMPT_COMMAND="__oc_mux_inject_history${__OC_PC:+;$__OC_PC}"',
     'fi',
   ]
-  const writeZshRc = `printf '%s\\n' ${zshRcLines.map(quotePosixShell).join(' ')} > "$__oc_tmp/.zshrc"`
-  const writeBashRc = `printf '%s\\n' ${bashRcLines.map(quotePosixShell).join(' ')} > "$__oc_tmp/bashrc"`
+}
+
+/**
+ * 命令在非交互 shell 中执行完后，exec 交互 shell 供人工接管。
+ * 通过临时 rc / 会话级 ZDOTDIR 在交互 shell 启动末尾注入刚执行的命令，
+ * 并将 HISTFILE 隔离在会话内（未指定会话目录时禁用 HISTFILE 持久化），
+ * 避免污染宿主全局 shell 历史。其他 shell 走原有 fallback。
+ */
+function interactiveShellWithHistory(command: string, sessionHistory?: SessionHistoryTarget): string {
   const tmpDir = '"${TMPDIR:-/tmp}/oc-mux-hist.XXXXXX"'
+  const writeBashRc = `printf '%s\\n' ${bashRcLines(sessionHistory?.bashHistoryFile).map(quotePosixShell).join(" ")} > "$__oc_tmp/bashrc"`
+  let zshBranch: string
+  if (sessionHistory) {
+    const zshDir = quotePosixShell(sessionHistory.zshDir)
+    zshBranch = `zsh) if [ -d ${zshDir} ]; then if [ -n "\${ZDOTDIR:-}" ] && [ "$ZDOTDIR" != ${zshDir} ]; then export __OC_MUX_ORIG_ZDOTDIR="$ZDOTDIR"; fi; __OC_HIST_CMD="$__oc_hist_cmd" ZDOTDIR=${zshDir} exec "$__oc_shell" -i; fi ;;`
+  } else {
+    const writeZshRc = Object.entries(zshHistoryRcFiles()).map(([file, content]) =>
+      `printf '%s' ${quotePosixShell(content)} > "$__oc_tmp/${file}"`,
+    ).join("; ")
+    zshBranch = `zsh) if __oc_tmp=$(mktemp -d ${tmpDir}); then ${writeZshRc}; if [ -n "\${ZDOTDIR:-}" ]; then export __OC_MUX_ORIG_ZDOTDIR="$ZDOTDIR"; fi; __OC_HIST_DIR="$__oc_tmp" __OC_HIST_CMD="$__oc_hist_cmd" ZDOTDIR="$__oc_tmp" exec "$__oc_shell" -i; fi ;;`
+  }
   return [
     `__oc_hist_cmd=${quotePosixShell(command)};`,
     '__oc_shell=${SHELL:-};',
     'case ${__oc_shell##*/} in',
-    `zsh) if __oc_tmp=$(mktemp -d ${tmpDir}); then ${writeZshRc}; __OC_HIST_DIR="$__oc_tmp" __OC_HIST_CMD="$__oc_hist_cmd" ZDOTDIR="$__oc_tmp" exec "$__oc_shell" -i; fi ;;`,
+    zshBranch,
     `bash) if __oc_tmp=$(mktemp -d ${tmpDir}); then ${writeBashRc}; __OC_HIST_DIR="$__oc_tmp" __OC_HIST_CMD="$__oc_hist_cmd" exec "$__oc_shell" --rcfile "$__oc_tmp/bashrc" -i; fi ;;`,
     'esac;',
     'if [ -n "$__oc_shell" ] && [ -x "$__oc_shell" ]; then exec "$__oc_shell" -i;',
     'elif [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi',
-  ].join(' ')
+  ].join(" ")
 }
 
 export function muxCommandArgs(backend: MuxBackend, args: readonly string[]): string[] {
@@ -122,7 +190,13 @@ export function quoteCmdArg(value: string): string {
 }
 
 /** 构造 pane 的 argv，避免由 tmux 额外解释用户命令。 */
-export function wrapShellCommand(backend: MuxBackend, command: string, channel?: string, exitFilePrefix?: string): string[] {
+export function wrapShellCommand(
+  backend: MuxBackend,
+  command: string,
+  channel?: string,
+  exitFilePrefix?: string,
+  sessionHistory?: SessionHistoryTarget,
+): string[] {
   // A trailing semicolon in an argv forwarded to tmux is a tmux command separator.
   const direct = command.endsWith(";") ? `${command}${useCmd(backend) ? " " : "\n"}` : command
   const executable = backend.executable ?? backend.kind
@@ -137,7 +211,7 @@ export function wrapShellCommand(backend: MuxBackend, command: string, channel?:
       + 'if __oc_tmp=$(mktemp "${__oc_exit}.XXXXXX"); then '
       + 'if ! { printf \'%s\\n\' "$__rc" > "$__oc_tmp" && mv -f "$__oc_tmp" "$__oc_exit"; }; then rm -f "$__oc_tmp"; fi; fi; '
       + signal
-      + interactiveShellWithHistory(command)]
+      + interactiveShellWithHistory(command, sessionHistory)]
   }
   if (!channel) return useCmd(backend) ? ["cmd.exe", "/d", "/c", direct] : ["sh", "-lc", direct]
   const args = muxCommandArgs(backend, ["wait-for", "-S", channel])

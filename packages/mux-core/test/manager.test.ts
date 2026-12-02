@@ -55,6 +55,7 @@ function fakeMux() {
         for (let i = 0; i < args.length; i += 7) pane.fields[args[i + 4]] = args[i + 5]
         return result()
       case "bind-key":
+      case "set-environment":
       case "set-hook": return result()
       case "list-keys": return result("", 1, "table does not exist")
       case "respawn-pane": {
@@ -450,8 +451,42 @@ describe("backend and state helpers", () => {
     // 注入只发生一次：hook 运行时把自己从 precmd/PROMPT_COMMAND 移除。
     expect(script).toContain("precmd_functions=(${precmd_functions:#__oc_mux_inject_history})")
     expect(script).toContain("unset -f __oc_mux_inject_history")
+    // 未指定会话历史目录时禁用 HISTFILE 持久化，不污染全局 shell 历史。
+    expect(script).toContain("unset HISTFILE")
+    expect(script).toContain("SAVEHIST=0")
+    expect(script).toContain("HISTFILESIZE=0")
     // 临时 rc 目录会在首个 prompt 时被清理，不残留。
     expect(script).toContain("rm -rf \"$__OC_HIST_DIR\"")
+  })
+
+  it("会话级历史目录隔离 zsh 与 bash 的 HISTFILE，并在重置或删除时清理", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "oc-mux-hist-state-"))
+    try {
+      const state = createMuxState(dir)
+      const first = await state.prepareSessionHistory("oc-proj-1234", { reset: true })
+      const zshrc = await readFile(join(first.zshDir, ".zshrc"), "utf8")
+      const zshenv = await readFile(join(first.zshDir, ".zshenv"), "utf8")
+      expect(zshenv).toContain("__OC_MUX_ORIG_ZDOTDIR")
+      expect(zshrc).toContain(`HISTFILE='${first.zshHistoryFile}'`)
+      expect(zshrc).toContain("fc -AI 2>/dev/null")
+      expect(zshrc).not.toContain("SAVEHIST=0")
+
+      const script = wrapShellCommand({ kind: "tmux", platform: "linux" }, "bun test", undefined, "/tmp/oc-exit-", first)[2]
+      expect(script).toContain(`ZDOTDIR='${first.zshDir}'`)
+      expect(script).toContain(first.bashHistoryFile)
+      expect(script).toContain('history -a "$HISTFILE"')
+      expect(script).not.toContain("SAVEHIST=0")
+
+      await writeFile(first.zshHistoryFile, "stale\n")
+      const kept = await state.prepareSessionHistory("oc-proj-1234")
+      expect(await readFile(kept.zshHistoryFile, "utf8")).toBe("stale\n")
+      await state.prepareSessionHistory("oc-proj-1234", { reset: true })
+      await expect(readFile(first.zshHistoryFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" })
+      await state.deleteSessionHistory("oc-proj-1234")
+      await expect(readFile(join(first.zshDir, ".zshrc"), "utf8")).rejects.toMatchObject({ code: "ENOENT" })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it("propagates external cancellation to a waiting mux client", async () => {

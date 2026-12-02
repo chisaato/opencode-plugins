@@ -183,3 +183,9 @@ export interface TaskFilter {
 export interface SendInputOptions {
   enter?: boolean
 }
+
+export interface SessionHistoryTarget {
+  zshDir: string
+  zshHistoryFile: string
+  bashHistoryFile: string
+}

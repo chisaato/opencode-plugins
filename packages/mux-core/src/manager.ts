@@ -81,10 +81,13 @@ export function createMuxManager(options: MuxManagerOptions = {}) {
   }
   const client = async () => {
     const backend = await getBackend()
+    const retainShell = options.keepShellOnExit !== false && supportsPosixMuxFeatures(backend)
     return createMuxClient(backend, runner, {
       byobuKeys: options.byobuKeys ?? (backend.tmuxConfig === undefined),
       statusTheme: options.statusTheme,
-      prepareExitFile: options.keepShellOnExit !== false && supportsPosixMuxFeatures(backend) ? state.prepareExitFile : undefined,
+      prepareExitFile: retainShell ? state.prepareExitFile : undefined,
+      prepareSessionHistory: retainShell ? state.prepareSessionHistory : undefined,
+      deleteSessionHistory: retainShell ? state.deleteSessionHistory : undefined,
     })
   }
 
@@ -538,7 +541,7 @@ export function createMuxManager(options: MuxManagerOptions = {}) {
       // 关闭前发现会话内未入库的受管 pane，同时保留已丢失 pane 的记录以便清理。
       const tasks = (await reconcile()).filter((task) => task.muxSession === sessionName)
       await (await client()).killSession(sessionName)
-      await Promise.all(tasks.map(deleteTaskState))
+      await Promise.all([state.deleteSessionHistory(sessionName), ...tasks.map(deleteTaskState)])
       return { ok: true as const, removed: tasks.length, sessionName }
     })
   }
