@@ -15,7 +15,8 @@
   },
   "files": [
     "src",
-    "README.md"
+    "README.md",
+    "COMPATIBILITY.md"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

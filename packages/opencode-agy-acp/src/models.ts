@@ -4,6 +4,9 @@ import { PROVIDER_ID } from "./constants.ts";
 
 type ModelInfo = Model.Info;
 
+// AGY ACP 实际上下文窗口上限为 512K，此处保留保守值 510K 留出协议开销
+export const DEFAULT_AGY_CONTEXT_LIMIT = 510_000;
+
 const DEFAULT_FALLBACK_MODELS: DiscoveredAgyModel[] = [
   {
     id: "gemini-2.5-pro",
@@ -51,7 +54,7 @@ export function buildAgyProviderModels(models: DiscoveredAgyModel[]): ModelInfo[
         status: "active",
         enabled: true,
         limit: {
-          context: 1_000_000,
+          context: DEFAULT_AGY_CONTEXT_LIMIT,
           output: 65_536,
         },
       }) as unknown as ModelInfo,

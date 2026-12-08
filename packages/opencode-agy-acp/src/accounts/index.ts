@@ -2,20 +2,37 @@ import { AgyAccountStore } from "./store.ts";
 import type { ResolvedAgyAccount } from "./types.ts";
 
 export {
+  readAccountConfigFile,
+  resolveConfigFilePath,
+  resolveEffectiveAccountConfig,
+  writeAccountConfigFile,
+  type ResolveAccountConfigOptions,
+} from "./config.ts";
+export {
   buildAgyAccountEnv,
+  buildCustomBackfillEnv,
   buildLoginCommand,
   buildToolHomeEnv,
+  expandRealHomeTemplate,
   resolveAccountsDir,
+  resolveOpenCodeConfigDir,
   resolveRealHome,
   resolveStateRoot,
+  resolveStorageDir,
   shellQuote,
+  type AgyAccountEnvOptions,
+  type ToolHomeEnvOptions,
 } from "./env.ts";
 export { getTokenFilePath, inspectAccountStatus } from "./inspect.ts";
 export { AgyAccountStore, createDefaultAccountStore, type AgyAccountStoreOptions } from "./store.ts";
 export {
   ACCOUNTS_STATE_VERSION,
+  CONFIG_FILE_NAME,
   DEFAULT_ACCOUNT_ID,
   DEFAULT_ACCOUNT_LABEL,
+  DEFAULT_STORAGE_SUBDIR,
+  type AgyAccountConfigFile,
+  type AgyAccountConfigView,
   type AgyAccountInspection,
   type AgyAccountRecord,
   type AgyAccountStateFile,

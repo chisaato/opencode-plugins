@@ -42,6 +42,10 @@ export type { AgyPromptCallbacks, AgyTurnUsage, DiscoveredAgyModel };
 export interface AgyAcpClientOptions {
   command?: string;
   account?: ResolvedAgyAccount;
+  persistedSessionId?: string;
+  onSessionCreated?: (agySessionId: string) => Promise<void> | void;
+  extraArgs?: string[];
+  extraEnv?: Record<string, string>;
 }
 
 export class AgyAcpClient {
@@ -54,19 +58,29 @@ export class AgyAcpClient {
   private currentThoughtLevel: string | null = null;
   private defaultThoughtLevel: string | null = null;
   private activeCallbacks: AgyPromptCallbacks | null = null;
+  private latestContextUsed: number | null = null;
   private stderrTail = "";
   private closed = false;
   private readonly cwd: string;
   private readonly command: string;
   private readonly account?: ResolvedAgyAccount;
+  private readonly persistedSessionId?: string;
+  private readonly onSessionCreated?: (agySessionId: string) => Promise<void> | void;
+  private readonly extraArgs: string[];
+  private readonly extraEnv?: Record<string, string>;
 
   constructor(cwd: string, optionsOrCommand: string | AgyAcpClientOptions = {}) {
     this.cwd = cwd;
     if (typeof optionsOrCommand === "string") {
       this.command = optionsOrCommand;
+      this.extraArgs = [];
     } else {
       this.command = optionsOrCommand.command ?? "agy";
       this.account = optionsOrCommand.account;
+      this.persistedSessionId = optionsOrCommand.persistedSessionId;
+      this.onSessionCreated = optionsOrCommand.onSessionCreated;
+      this.extraArgs = optionsOrCommand.extraArgs ? [...optionsOrCommand.extraArgs] : [];
+      this.extraEnv = optionsOrCommand.extraEnv;
     }
   }
 
@@ -79,7 +93,9 @@ export class AgyAcpClient {
       return this.initResponse;
     }
 
-    const args = ["acp", "--stdio"];
+    const args = ["acp", "--stdio", ...this.extraArgs];
+    const baseEnv = this.account?.env ?? process.env;
+    const spawnEnv = this.extraEnv ? { ...baseEnv, ...this.extraEnv } : baseEnv;
     log.debug(
       "[opencode-agy-acp] spawning",
       this.command,
@@ -92,7 +108,7 @@ export class AgyAcpClient {
 
     const child = spawn(this.command, args, {
       cwd: this.cwd,
-      env: this.account?.env ?? process.env,
+      env: spawnEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child = child;
@@ -151,6 +167,16 @@ export class AgyAcpClient {
   }
 
   private handleSessionUpdate(update: SessionUpdate): void {
+    if (
+      update.sessionUpdate === "usage_update" &&
+      typeof update.used === "number" &&
+      Number.isFinite(update.used) &&
+      update.used >= 0
+    ) {
+      this.latestContextUsed = Math.round(update.used);
+      return;
+    }
+
     const cb = this.activeCallbacks;
     if (!cb) return;
 
@@ -223,11 +249,38 @@ export class AgyAcpClient {
     return { models };
   }
 
-  async ensureSession(systemPrompt?: string): Promise<string> {
+  async ensureSession(
+    systemPrompt?: string,
+  ): Promise<{ sessionId: string; isFreshSession: boolean }> {
     const init = await this.start();
-    if (this.activeSessionId) return this.activeSessionId;
+    if (this.activeSessionId) {
+      return { sessionId: this.activeSessionId, isFreshSession: false };
+    }
 
     const conn = this.requireConnection();
+    if (this.persistedSessionId && init.agentCapabilities?.loadSession) {
+      try {
+        const loaded = await conn.loadSession({
+          sessionId: this.persistedSessionId,
+          cwd: this.cwd,
+          mcpServers: [],
+        });
+        this.activeSessionId = this.persistedSessionId;
+        this.currentConfigOptions = loaded.configOptions ?? null;
+        this.currentModel = readSelectCurrentValue(this.currentConfigOptions, "model");
+        this.currentThoughtLevel = readSelectCurrentValue(this.currentConfigOptions, "thought_level");
+        this.defaultThoughtLevel = this.currentThoughtLevel;
+        log.debug("[opencode-agy-acp] resumed ACP session via loadSession:", this.persistedSessionId);
+        return { sessionId: this.persistedSessionId, isFreshSession: false };
+      } catch (err) {
+        log.debug(
+          "[opencode-agy-acp] loadSession failed, creating new session:",
+          this.persistedSessionId,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+
     const meta =
       systemPrompt && supportsAppendSystemPrompt(init)
         ? { antigravity: { systemPrompt: { append: systemPrompt } } }
@@ -252,7 +305,10 @@ export class AgyAcpClient {
     this.currentModel = readSelectCurrentValue(this.currentConfigOptions, "model");
     this.currentThoughtLevel = readSelectCurrentValue(this.currentConfigOptions, "thought_level");
     this.defaultThoughtLevel = this.currentThoughtLevel;
-    return created.sessionId;
+    await Promise.resolve(this.onSessionCreated?.(created.sessionId)).catch((err) => {
+      log.debug("[opencode-agy-acp] onSessionCreated callback failed", err);
+    });
+    return { sessionId: created.sessionId, isFreshSession: true };
   }
 
   async configureModel(modelId?: string, thoughtLevel?: string): Promise<void> {
@@ -295,13 +351,21 @@ export class AgyAcpClient {
       modelId?: string;
       thoughtLevel?: string;
       systemPrompt?: string;
+      priorHistoryText?: string;
       callbacks: AgyPromptCallbacks;
     },
   ): Promise<{ stopReason: string; usage?: AgyTurnUsage }> {
-    const sessionId = await this.ensureSession(options.systemPrompt);
+    const { sessionId, isFreshSession } = await this.ensureSession(options.systemPrompt);
     await this.configureModel(options.modelId, options.thoughtLevel);
 
+    // 仅在新建/重开 AGY 会话且 OpenCode 侧已有前置历史（如中途切模型）时补齐一次上下文
+    const promptBlocks: ContentBlock[] =
+      isFreshSession && options.priorHistoryText
+        ? [{ type: "text", text: options.priorHistoryText }, ...blocks]
+        : blocks;
+
     let fullAssistantText = "";
+    this.latestContextUsed = null;
     this.activeCallbacks = {
       ...options.callbacks,
       onTextChunk: (text) => {
@@ -311,11 +375,12 @@ export class AgyAcpClient {
     };
 
     try {
-      const res = await this.requireConnection().prompt({ sessionId, prompt: blocks });
+      const res = await this.requireConnection().prompt({ sessionId, prompt: promptBlocks });
       if (res.stopReason === "end_turn") {
         const execError = extractExecutorError(fullAssistantText);
         if (execError) throw new Error(execError);
       }
+      const contextUsed = this.latestContextUsed;
       const usage: AgyTurnUsage | undefined = res.usage
         ? {
             inputTokens: res.usage.inputTokens,
@@ -330,8 +395,16 @@ export class AgyAcpClient {
             ...(typeof res.usage.thoughtTokens === "number"
               ? { thoughtTokens: res.usage.thoughtTokens }
               : {}),
+            ...(contextUsed !== null ? { contextUsedTokens: contextUsed } : {}),
           }
-        : undefined;
+        : contextUsed !== null
+          ? {
+              inputTokens: contextUsed,
+              outputTokens: 0,
+              totalTokens: contextUsed,
+              contextUsedTokens: contextUsed,
+            }
+          : undefined;
       return { stopReason: res.stopReason, usage };
     } finally {
       this.activeCallbacks = null;

@@ -1,5 +1,10 @@
 #!/usr/bin/env node
-import { createDefaultAccountStore, type AgyAccountView } from "./accounts/index.ts";
+import {
+  createDefaultAccountStore,
+  DEFAULT_STORAGE_SUBDIR,
+  type AgyAccountConfigView,
+  type AgyAccountView,
+} from "./accounts/index.ts";
 
 const STATUS_TEXT: Record<AgyAccountView["status"], string> = {
   signed_in: "signed_in",
@@ -14,14 +19,36 @@ function printUsage(): void {
       "Usage: agy-account <command>",
       "",
       "Commands:",
-      "  list                       List all Antigravity accounts and status",
-      "  use <id|label>             Switch active Antigravity account",
-      "  add <label> [home]         Create isolated account and print terminal login command",
-      "  rename <id|label> <label>  Rename an isolated account",
-      "  remove <id|label>          Remove an isolated account entry (keeps directory)",
-      "  env [id|label]             Print terminal login command for account",
+      "  list                         List all Antigravity accounts and status",
+      "  use <id|label>               Switch active Antigravity account",
+      "  add <label> [home]           Create isolated account and print terminal login command",
+      "  rename <id|label> <label>    Rename an isolated account",
+      "  remove <id|label>            Remove an isolated account entry (keeps directory)",
+      "  env [id|label]               Print terminal login command for account",
+      "  config                       Show storage path & env backfill config",
+      "  config dir <path|default>    Set account storage directory (relative to OpenCode config dir)",
+      "  config env <KEY=VALUE>       Add or update a custom backfill env var",
+      "  config unset <KEY>           Remove a custom backfill env var",
+      "  config autodetect <on|off>   Toggle disk-existence auto-detection for tool homes",
     ].join("\n"),
   );
+}
+
+function printConfig(cfg: AgyAccountConfigView): void {
+  console.log(`Config file: ${cfg.configFilePath}`);
+  console.log(`OpenCode config dir: ${cfg.opencodeConfigDir}`);
+  console.log(`Storage dir setting: ${cfg.storageDir}`);
+  console.log(`Resolved storage dir: ${cfg.resolvedStorageDir}`);
+  console.log(`Auto-detect existing tool homes: ${cfg.autoDetectExistingToolHomes ? "on" : "off"}`);
+  const entries = Object.entries(cfg.env);
+  if (entries.length === 0) {
+    console.log("Custom backfill env: (none)");
+  } else {
+    console.log("Custom backfill env:");
+    for (const [k, v] of entries) {
+      console.log(`  ${k}=${v}`);
+    }
+  }
 }
 
 function main(): void {
@@ -31,6 +58,56 @@ function main(): void {
 
   if (sub === "help" || sub === "-h" || sub === "--help") {
     printUsage();
+    return;
+  }
+
+  if (sub === "config") {
+    const action = (args[1] ?? "show").toLowerCase();
+    if (action === "show" || action === "get") {
+      printConfig(store.getConfig());
+      return;
+    }
+    if (action === "dir" || action === "storage") {
+      const nextDir = args.slice(2).join(" ").trim();
+      if (!nextDir) throw new Error("Usage: agy-account config dir <path|default>");
+      printConfig(
+        store.updateConfig({
+          storageDir: nextDir === "default" ? DEFAULT_STORAGE_SUBDIR : nextDir,
+        }),
+      );
+      return;
+    }
+    if (action === "env") {
+      const pair = args.slice(2).join(" ").trim();
+      const eq = pair.indexOf("=");
+      if (eq <= 0 || !pair.slice(0, eq).trim() || !pair.slice(eq + 1).trim()) {
+        throw new Error("Usage: agy-account config env <KEY=VALUE>");
+      }
+      const key = pair.slice(0, eq).trim();
+      const val = pair.slice(eq + 1).trim();
+      const cur = store.getConfig();
+      printConfig(store.updateConfig({ env: { ...cur.env, [key]: val } }));
+      return;
+    }
+    if (action === "unset" || action === "rm-env") {
+      const key = args[2]?.trim();
+      if (!key) throw new Error("Usage: agy-account config unset <KEY>");
+      const cur = store.getConfig();
+      const nextEnv = { ...cur.env };
+      delete nextEnv[key];
+      printConfig(store.updateConfig({ env: nextEnv }));
+      return;
+    }
+    if (action === "autodetect") {
+      const val = (args[2] ?? "").toLowerCase();
+      if (val !== "on" && val !== "off" && val !== "true" && val !== "false") {
+        throw new Error("Usage: agy-account config autodetect <on|off>");
+      }
+      printConfig(store.updateConfig({ autoDetectExistingToolHomes: val === "on" || val === "true" }));
+      return;
+    }
+    printUsage();
+    process.exitCode = 1;
     return;
   }
 

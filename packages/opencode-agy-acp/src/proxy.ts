@@ -5,7 +5,8 @@ import {
   type AgyAccountStore,
   type ResolvedAgyAccount,
 } from "./accounts/index.ts";
-import { AgySessionPool } from "./acp/pool.ts";
+import { AgySessionPool, type AgyLaunchOverrides } from "./acp/pool.ts";
+import type { AgySessionBindingStore } from "./acp/session-map.ts";
 import {
   ACCOUNT_HEADER,
   DIRECTORY_HEADER,
@@ -30,6 +31,8 @@ import {
 export interface AgyProxyServerOptions {
   command?: string;
   accountStore?: AgyAccountStore;
+  bindingStore?: AgySessionBindingStore;
+  prepareLaunch?: (account?: ResolvedAgyAccount) => AgyLaunchOverrides;
 }
 
 export class AgyProxyServer {
@@ -43,7 +46,11 @@ export class AgyProxyServer {
       this.pool = new AgySessionPool(optionsOrCommand);
       this.accountStore = createDefaultAccountStore();
     } else {
-      this.pool = new AgySessionPool(optionsOrCommand.command ?? "agy");
+      this.pool = new AgySessionPool({
+        command: optionsOrCommand.command,
+        bindingStore: optionsOrCommand.bindingStore,
+        prepareLaunch: optionsOrCommand.prepareLaunch,
+      });
       this.accountStore = optionsOrCommand.accountStore ?? createDefaultAccountStore();
     }
   }
@@ -140,7 +147,7 @@ export class AgyProxyServer {
       return;
     }
 
-    const { systemPrompt, userBlocks } = extractPromptPayload(body.messages);
+    const { systemPrompt, userBlocks, priorHistoryText } = extractPromptPayload(body.messages);
     if (userBlocks.length === 0) {
       res.writeHead(400, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { message: "No user message found in request" } }));
@@ -173,6 +180,7 @@ export class AgyProxyServer {
             modelId: body.model,
             thoughtLevel,
             systemPrompt,
+            priorHistoryText,
             callbacks: {
               onTextChunk: (text) => {
                 accumulatedText += text;

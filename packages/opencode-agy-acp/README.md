@@ -4,10 +4,12 @@ OpenCode V2 插件：通过本机 `agy acp`（Agent Client Protocol）与本地 
 
 > **说明**：由于谷歌政策不明朗，该插件暂不发布到 npm。如需安装，请从源码运行。
 
+与其他插件、客户端、多账号及会话机制的配合情况，见 [兼容性说明](./COMPATIBILITY.md)。
+
 ## 前置条件
 
-1. 本机已安装 Antigravity CLI（`agy >= 1.5.1`）并已完成登录。
-2. 注意登录态差异：`agy 1.5.14+` 在 SSH 会话下读取 token 文件，在本地桌面会话下读取系统 keyring，两者的登录态可能不同。
+1. 本机已安装 Antigravity CLI（`agy >= 1.5.1`）。
+2. 默认账号使用本机现有 `agy` 登录态；如需多账号并行，可创建隔离 HOME 账号并按提示在终端手动登录。
 
 ## 从源码安装与配置
 
@@ -30,7 +32,7 @@ bun install
 }
 ```
 
-如需开启调试日志，可改用对象形式传入 `options.debug`：
+如需开启调试日志、指定账号存储路径或自定义回填环境变量，可改用对象形式传入 `options`：
 
 ```jsonc
 {
@@ -38,7 +40,19 @@ bun install
     {
       "package": "/path/to/opencode-plugins/packages/opencode-agy-acp",
       "options": {
-        "debug": true
+        "debug": true,
+        // 不写绝对路径时，从 OpenCode 自身配置目录往下算（默认为 opencode-agy-acp）
+        "storageDir": "agy-accounts",
+        // 可选：仅当真实 HOME 下存在对应工具目录时自动探测回填（默认 true）
+        "autoDetectExistingToolHomes": true,
+        // 可选：额外回填的任意环境变量，支持 ~ 或 ${REAL_HOME} 展开为真实 HOME
+        "env": {
+          "MY_TOOL_HOME": "~/.mytool"
+        },
+        // 可选：是否透传本机 BillionContext HTTP 代理到 agy acp（默认检测到即开启）
+        "billionContext": true,
+        // 可选：是否在检测到 AGY Hindsight hook 时通过影子 --gemini-dir 去重（默认 true）
+        "disableAgyHindsight": true
       }
     }
   ]
@@ -47,10 +61,38 @@ bun install
 
 修改后重启 / 重载 OpenCode 实例即可生效。
 
+## 多账号隔离、存储路径与环境变量回填
+
+- **隔离原理**：默认 `System Default` 直接复用本机当前已登录的 AGY 账号（不修改 `HOME`），从第 2 个添加的隔离账号起使用独立 `HOME` + `SSH_CONNECTION="127.0.0.1 0 127.0.0.1 0"` 写入独立目录下的 `antigravity-oauth-token`。
+- **动态环境变量回填**：不再硬编码强制注入固定的工具目录；默认仅当真实 `HOME` 下对应工具目录实际存在且父环境未设置时才回填（可通过 `autoDetectExistingToolHomes: false` 关闭），并支持通过 `env` 配置补充或覆盖你本机特有的任意环境变量。
+- **存储路径规则**：共享配置保存在 `<OpenCode配置目录>/opencode-agy-acp.json`。`storageDir` 未填写或为相对路径时，从 OpenCode 配置目录（`OPENCODE_CONFIG_DIR` > `XDG_CONFIG_HOME/opencode` > `~/.config/opencode`）往下算，默认为 `<OpenCode配置目录>/opencode-agy-acp`；填写 `~/...` 或绝对路径则直接定位到对应目录（也可通过 `OPENCODE_AGY_STORAGE_DIR` 覆盖）。
+- **安全约定**：插件不会自动弹出浏览器或替你执行登录；新增或遇到未登录账号时，会给出隔离命令提示，由用户在终端自行执行 `agy acp --login` 完成登录。
+
+四端入口共享同一份配置与账号状态：
+
+1. **OpenChamber 状态栏与面板**：配套扩展 [`@misakacloud/openchamber-agy-acp`](../openchamber-agy-acp/README.md) 在状态栏提供下拉秒切、侧栏 Status 卡片，以及包含存储路径与回填变量编辑的完整 Panel 页面。
+2. **OpenCode Web / OpenChamber 原生连接**：在 Provider Connections 中选择 `Antigravity (ACP)` 绑定/切换账号别名。
+3. **OpenCode TUI 与斜杠命令**：
+   - TUI 模式下按 `Ctrl+P` 搜索 `Antigravity Accounts` 或输入 `/agy-account` 打开交互式管理弹窗（含「存储路径与环境变量设置」）；
+   - 非 TUI / Web 聊天中可执行 `/agy-account list|use|add|rename|remove|env|config`。
+4. **独立 CLI**：
+
+```sh
+bun run ./packages/opencode-agy-acp/src/cli.ts list
+bun run ./packages/opencode-agy-acp/src/cli.ts config dir /path/to/storage
+bun run ./packages/opencode-agy-acp/src/cli.ts config env MY_VAR=~/val
+```
+
 ## 工作方式（原型说明）
 
-- **协议桥接**：插件通过 `@agentclientprotocol/sdk` 启动 `agy acp --stdio` 子进程，并使用本机 `127.0.0.1` 随机端口的 OpenAI-compatible HTTP 代理向 OpenCode 提供 `antigravity` Provider。
-- **模型与思考等级发现**：加载后在后台自动探测 `agy` 支持的模型列表及各模型对应的 `thought_level`（映射为 OpenCode 的 model variants）；未显式选择 variant（`default`）时自动沿用 `agy` 默认值。
+- **协议桥接**：插件通过 `@agentclientprotocol/sdk` 启动 `agy acp --stdio` 子进程，并在 `127.0.0.1` 随机端口提供本地 OpenAI-compatible 代理（使用 `/__acp/v1` 前缀）。
+- **OpenCode 数据库持久化与中途切模型续接**：借助 OpenCode 插件存储（`ctx.storage`）持久化 `accountId + openCodeSessionID + cwd → agySessionId` 映射；进程重启或空闲回收后优先通过 ACP `loadSession` 恢复原会话。当同一 OpenCode 会话从其他模型中途切到 Antigravity 时，首个新建 AGY 会话会自动附带前置对话摘要上下文，后续轮次保持增量发送。
+- **上下文窗口**：由于 `agy acp` 协议本身不返回模型 `context` 上限，模型默认上限保守设为 `510K`（`510_000`）。
+- **与 BillionContext / Hindsight 条件共存**：
+  - OpenCode → 插件本地代理采用 `/__acp/` 前缀，避免被 OpenCode 侧 BillionContext 误拦截；同时自动合并末尾连续 `user` 消息。
+  - 若检测到本机运行了真实 HTTP `BILLION_CONTEXT_PROXY`（非 `billion-context.inline`），插件会自动通过 `CLOUD_CODE_URL` / `--cloud_code_endpoint` 将 `agy acp` 的上游请求接入 BillionContext。
+  - 若检测到目标账号 `.gemini/config/hooks.json` 挂载了 Hindsight hook，插件会按需生成只读影子 `--gemini-dir` 剥离其中的 Hindsight hook（不修改用户原 `~/.gemini`），保留全部登录态与 MCP 配置并避免双端重复检索记忆。
+- **模型与思考等级**：后台探测 `agy` 支持的模型列表及 `thought_level`（映射为 OpenCode variants）；Orchestrator 系列模型在 `agy acp` 协议层不提供 `thought_level`，因此保留默认不传思考等级。
 - **工具与权限（原型边界）**：由于 `agy acp` 不允许禁用内置提示词与原生工具，当前原型中工具调用由 `agy` 内部执行，ACP `requestPermission` 默认自动放行 `allow_once`。
 
 ## 日志与排障

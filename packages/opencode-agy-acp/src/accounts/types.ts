@@ -1,6 +1,8 @@
 export const DEFAULT_ACCOUNT_ID = "default";
 export const DEFAULT_ACCOUNT_LABEL = "System Default";
 export const ACCOUNTS_STATE_VERSION = 1;
+export const DEFAULT_STORAGE_SUBDIR = "opencode-agy-acp";
+export const CONFIG_FILE_NAME = "opencode-agy-acp.json";
 
 export type AgyAccountStatusKind =
   | "signed_in"
@@ -20,6 +22,21 @@ export interface AgyAccountStateFile {
   version: 1;
   activeAccountId: string;
   accounts: AgyAccountRecord[];
+}
+
+export interface AgyAccountConfigFile {
+  storageDir?: string;
+  autoDetectExistingToolHomes?: boolean;
+  env?: Record<string, string>;
+}
+
+export interface AgyAccountConfigView {
+  configFilePath: string;
+  opencodeConfigDir: string;
+  storageDir: string;
+  resolvedStorageDir: string;
+  autoDetectExistingToolHomes: boolean;
+  env: Record<string, string>;
 }
 
 export interface AgyAccountInspection {

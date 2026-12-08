@@ -1,11 +1,15 @@
-import type { Plugin, Provider } from "@opencode/plugin";
+import type { Credential, Plugin, Provider } from "@opencode/plugin";
 import {
   createDefaultAccountStore,
   DEFAULT_ACCOUNT_ID,
   type AgyAccountStore,
   type ResolvedAgyAccount,
 } from "./accounts/index.ts";
+import { buildBillionContextLaunchConfig } from "./acp/billion-context.ts";
 import { AgyAcpClient } from "./acp/client.ts";
+import type { AgyLaunchOverrides } from "./acp/pool.ts";
+import { AgySessionBindingStore } from "./acp/session-map.ts";
+import { prepareShadowGeminiDir } from "./acp/shadow-gemini.ts";
 import { registerAccountCommand } from "./command.ts";
 import {
   ACCOUNT_HEADER,
@@ -80,14 +84,75 @@ function resolveOrCreateAccountFromForm(
   }
 }
 
+interface PluginOptionsInput {
+  debug?: unknown;
+  storageDir?: unknown;
+  autoDetectExistingToolHomes?: unknown;
+  env?: unknown;
+  billionContext?: unknown;
+  disableAgyHindsight?: unknown;
+}
+
+function sanitizeCustomEnvOption(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    if (!key || typeof v !== "string") continue;
+    const val = v.trim();
+    if (!val) continue;
+    out[key] = val;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export const AgyAcpPlugin: Plugin.Plugin = {
   id: "misakacloud.opencode-agy-acp",
   async setup(ctx) {
-    const debugOpt = (ctx.options as { debug?: unknown } | undefined)?.debug;
-    setDebugOverride(typeof debugOpt === "boolean" ? debugOpt : undefined);
+    const opts = (ctx.options as PluginOptionsInput | undefined) ?? {};
+    setDebugOverride(typeof opts.debug === "boolean" ? opts.debug : undefined);
     const directory = ctx.location.directory;
-    const accountStore = createDefaultAccountStore();
-    const proxy = new AgyProxyServer({ accountStore });
+    const accountStore = createDefaultAccountStore({
+      storageDir: typeof opts.storageDir === "string" ? opts.storageDir : undefined,
+      autoDetectExistingToolHomes:
+        typeof opts.autoDetectExistingToolHomes === "boolean"
+          ? opts.autoDetectExistingToolHomes
+          : undefined,
+      customEnv: sanitizeCustomEnvOption(opts.env),
+    });
+    const bindingStore = new AgySessionBindingStore(ctx.storage);
+    const billionContextOpt =
+      typeof opts.billionContext === "boolean" || typeof opts.billionContext === "string"
+        ? opts.billionContext
+        : undefined;
+    const disableAgyHindsight =
+      typeof opts.disableAgyHindsight === "boolean" ? opts.disableAgyHindsight : true;
+
+    const prepareLaunch = (account?: ResolvedAgyAccount): AgyLaunchOverrides => {
+      const target = account ?? accountStore.getActiveAccount();
+      const extraArgs: string[] = [];
+      const extraEnv: Record<string, string> = {};
+
+      const shadowGemini = prepareShadowGeminiDir(target.home, { enabled: disableAgyHindsight });
+      if (shadowGemini) {
+        extraArgs.push("--gemini-dir", shadowGemini);
+      }
+
+      const bc = buildBillionContextLaunchConfig(target.env, { billionContext: billionContextOpt });
+      if (bc.extraArgs) extraArgs.push(...bc.extraArgs);
+      if (bc.extraEnv) Object.assign(extraEnv, bc.extraEnv);
+
+      return {
+        ...(extraArgs.length > 0 ? { extraArgs } : {}),
+        ...(Object.keys(extraEnv).length > 0 ? { extraEnv } : {}),
+      };
+    };
+
+    const proxy = new AgyProxyServer({
+      accountStore,
+      bindingStore,
+      prepareLaunch,
+    });
     let baseURL = "http://127.0.0.1:0/__acp/v1";
 
     try {
@@ -105,7 +170,12 @@ export const AgyAcpPlugin: Plugin.Plugin = {
         log.warn("[opencode-agy-acp]", check.diagnostic);
         return;
       }
-      const probe = new AgyAcpClient(directory, { account });
+      const launch = prepareLaunch(account);
+      const probe = new AgyAcpClient(directory, {
+        account,
+        extraArgs: launch.extraArgs,
+        extraEnv: launch.extraEnv,
+      });
       try {
         const catalog = await probe.discoverCatalog();
         if (setDiscoveredAgyModels(catalog.models)) {
@@ -202,7 +272,7 @@ export const AgyAcpPlugin: Plugin.Plugin = {
             ].join("\n"),
             callback: Promise.resolve({
               type: "oauth" as const,
-              methodID: AUTH_METHOD_ID,
+              methodID: AUTH_METHOD_ID as Credential.OAuth["methodID"],
               refresh: resolved.id,
               access: resolved.id,
               expires: 0,

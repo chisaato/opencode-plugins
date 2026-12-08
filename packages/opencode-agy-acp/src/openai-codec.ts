@@ -34,19 +34,45 @@ export interface OpenAIUsage {
 
 export function toOpenAIUsage(usage: AgyTurnUsage | undefined): OpenAIUsage | undefined {
   if (!usage) return undefined;
-  const cachedRead = usage.cachedReadTokens ?? 0;
-  const cachedWrite = usage.cachedWriteTokens ?? 0;
-  const thoughtTokens = usage.thoughtTokens ?? 0;
+  const cachedRead = Math.max(0, usage.cachedReadTokens ?? 0);
+  const cachedWrite = Math.max(0, usage.cachedWriteTokens ?? 0);
+  const outputTokens = Math.max(0, usage.outputTokens ?? 0);
+  const thoughtTokens = Math.max(0, usage.thoughtTokens ?? 0);
+
+  // 若 inputTokens 小于缓存总量，说明 ACP 的 inputTokens 仅计非缓存输入，需加回以匹配 OpenAI prompt_tokens 总口径
+  const rawInput = Math.max(0, usage.inputTokens ?? 0);
+  const rawPromptTokens =
+    rawInput < cachedRead + cachedWrite ? rawInput + cachedRead + cachedWrite : rawInput;
+
+  let promptTokens = rawPromptTokens;
+  let scaledCachedRead = cachedRead;
+  let scaledCachedWrite = cachedWrite;
+
+  // 若存在单次窗口实时占用 usage_update.used，且各内部 step 累加已超过当前窗口，收敛回真实窗口大小
+  if (
+    typeof usage.contextUsedTokens === "number" &&
+    Number.isFinite(usage.contextUsedTokens) &&
+    usage.contextUsedTokens > 0 &&
+    rawPromptTokens > usage.contextUsedTokens
+  ) {
+    promptTokens = Math.round(usage.contextUsedTokens);
+    const scale = rawPromptTokens > 0 ? promptTokens / rawPromptTokens : 1;
+    scaledCachedRead = Math.min(promptTokens, Math.round(cachedRead * scale));
+    scaledCachedWrite = Math.min(
+      Math.max(0, promptTokens - scaledCachedRead),
+      Math.round(cachedWrite * scale),
+    );
+  }
 
   return {
-    prompt_tokens: usage.inputTokens,
-    completion_tokens: usage.outputTokens,
-    total_tokens: usage.totalTokens,
-    ...(cachedRead > 0 || cachedWrite > 0
+    prompt_tokens: promptTokens,
+    completion_tokens: outputTokens,
+    total_tokens: promptTokens + outputTokens,
+    ...(scaledCachedRead > 0 || scaledCachedWrite > 0
       ? {
           prompt_tokens_details: {
-            ...(cachedRead > 0 ? { cached_tokens: cachedRead } : {}),
-            ...(cachedWrite > 0 ? { cache_write_tokens: cachedWrite } : {}),
+            ...(scaledCachedRead > 0 ? { cached_tokens: scaledCachedRead } : {}),
+            ...(scaledCachedWrite > 0 ? { cache_write_tokens: scaledCachedWrite } : {}),
           },
         }
       : {}),
@@ -84,9 +110,48 @@ export function toAcpContentBlocks(content: OpenAIMessage["content"]): ContentBl
   return blocks;
 }
 
+const MAX_PRIOR_HISTORY_CHARS = 48_000;
+
+function extractPlainText(content: OpenAIMessage["content"]): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((p) => p.type === "text" && typeof p.text === "string")
+    .map((p) => p.text)
+    .join("\n")
+    .trim();
+}
+
+function formatPriorHistory(messages: OpenAIMessage[], endExclusive: number): string | undefined {
+  if (endExclusive <= 0) return undefined;
+  const turns: string[] = [];
+  for (let i = 0; i < endExclusive; i++) {
+    const msg = messages[i]!;
+    if (msg.role !== "user" && msg.role !== "assistant") continue;
+    const text = extractPlainText(msg.content);
+    if (!text) continue;
+    const roleLabel = msg.role === "user" ? "User" : "Assistant";
+    turns.push(`[${roleLabel}]\n${text}`);
+  }
+  if (turns.length === 0) return undefined;
+
+  let joined = turns.join("\n\n");
+  if (joined.length > MAX_PRIOR_HISTORY_CHARS) {
+    joined = `...(earlier history truncated)...\n\n${joined.slice(-MAX_PRIOR_HISTORY_CHARS)}`;
+  }
+
+  return [
+    "<prior_conversation_history>",
+    "(This OpenCode session switched to Antigravity mid-conversation. Here is the preceding conversation history for context:)",
+    joined,
+    "</prior_conversation_history>",
+  ].join("\n");
+}
+
 export function extractPromptPayload(messages: OpenAIMessage[] | undefined): {
   systemPrompt?: string;
   userBlocks: ContentBlock[];
+  priorHistoryText?: string;
 } {
   if (!messages || messages.length === 0) {
     return { userBlocks: [] };
@@ -98,16 +163,8 @@ export function extractPromptPayload(messages: OpenAIMessage[] | undefined): {
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]!;
     if (msg.role === "system" || msg.role === "developer") {
-      if (typeof msg.content === "string" && msg.content.trim()) {
-        systemParts.push(msg.content.trim());
-      } else if (Array.isArray(msg.content)) {
-        const text = msg.content
-          .filter((p) => p.type === "text" && typeof p.text === "string")
-          .map((p) => p.text)
-          .join("\n")
-          .trim();
-        if (text) systemParts.push(text);
-      }
+      const text = extractPlainText(msg.content);
+      if (text) systemParts.push(text);
     } else if (msg.role === "assistant") {
       lastAssistantIndex = i;
     }
@@ -122,9 +179,13 @@ export function extractPromptPayload(messages: OpenAIMessage[] | undefined): {
     }
   }
 
+  const priorHistoryText =
+    lastAssistantIndex >= 0 ? formatPriorHistory(messages, lastAssistantIndex + 1) : undefined;
+
   return {
     systemPrompt: systemParts.length > 0 ? systemParts.join("\n\n") : undefined,
     userBlocks,
+    ...(priorHistoryText ? { priorHistoryText } : {}),
   };
 }
 

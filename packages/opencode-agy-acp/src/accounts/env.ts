@@ -1,34 +1,17 @@
+import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DEFAULT_STORAGE_SUBDIR } from "./types.ts";
 
 const SSH_LOOPBACK_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
 
-export function resolveRealHome(
-  baseEnv: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): string {
-  const fromEnv = platform === "win32" ? baseEnv.USERPROFILE : baseEnv.HOME;
-  if (typeof fromEnv === "string" && fromEnv.trim()) {
-    return path.resolve(fromEnv.trim());
-  }
-  return os.homedir();
+export interface ToolHomeEnvOptions {
+  exists?: (candidatePath: string) => boolean;
+  autoDetectExistingToolHomes?: boolean;
 }
 
-export function resolveStateRoot(
-  baseEnv: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): string {
-  const realHome = resolveRealHome(baseEnv, platform);
-  const xdgState = baseEnv.XDG_STATE_HOME?.trim();
-  const baseState = xdgState ? path.resolve(xdgState) : path.join(realHome, ".local", "state");
-  return path.join(baseState, "opencode-agy-acp");
-}
-
-export function resolveAccountsDir(
-  baseEnv: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): string {
-  return path.join(resolveStateRoot(baseEnv, platform), "accounts");
+export interface AgyAccountEnvOptions extends ToolHomeEnvOptions {
+  customEnv?: Record<string, string>;
 }
 
 function namedEnv(
@@ -45,45 +28,151 @@ function namedEnv(
   return typeof val === "string" ? val : "";
 }
 
-// 覆盖 HOME 后把工具管理器目录按真实 HOME/XDG 回填，避免 mise/asdf/volta 等 shim 找不到工具
+export function resolveRealHome(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const win = platform === "win32";
+  const fromEnv = namedEnv(baseEnv, win ? "USERPROFILE" : "HOME", win).trim();
+  if (fromEnv) {
+    return (win ? path.win32 : path).resolve(fromEnv);
+  }
+  return os.homedir();
+}
+
+export function resolveOpenCodeConfigDir(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const win = platform === "win32";
+  const p = win ? path.win32 : path;
+  const explicit = namedEnv(baseEnv, "OPENCODE_CONFIG_DIR", win).trim();
+  if (explicit) {
+    return p.resolve(expandRealHomeTemplate(explicit, resolveRealHome(baseEnv, platform), platform));
+  }
+  const realHome = resolveRealHome(baseEnv, platform);
+  const xdgConfig = namedEnv(baseEnv, "XDG_CONFIG_HOME", win).trim();
+  const configBase = xdgConfig
+    ? p.resolve(expandRealHomeTemplate(xdgConfig, realHome, platform))
+    : p.join(realHome, ".config");
+  return p.join(configBase, "opencode");
+}
+
+export function expandRealHomeTemplate(
+  value: string,
+  realHome: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  let expanded = value.replace(/\$\{REAL_HOME\}/g, realHome);
+  if (expanded === "~") return realHome;
+  if (expanded.startsWith("~/") || expanded.startsWith("~\\")) {
+    expanded = p.join(realHome, expanded.slice(2));
+  }
+  return expanded;
+}
+
+// 默认及相对路径均基于 OpenCode 配置目录向下解析；~ 或绝对路径直接解析为目标目录
+export function resolveStorageDir(
+  configuredDir?: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const configDir = resolveOpenCodeConfigDir(baseEnv, platform);
+  const realHome = resolveRealHome(baseEnv, platform);
+  const raw = configuredDir?.trim();
+  if (!raw) {
+    return p.resolve(configDir, DEFAULT_STORAGE_SUBDIR);
+  }
+  const expanded = expandRealHomeTemplate(raw, realHome, platform);
+  return p.isAbsolute(expanded) ? p.resolve(expanded) : p.resolve(configDir, expanded);
+}
+
+// 兼容保留旧导出名称
+export function resolveStateRoot(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return resolveStorageDir(undefined, baseEnv, platform);
+}
+
+export function resolveAccountsDir(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  return p.join(resolveStorageDir(undefined, baseEnv, platform), "accounts");
+}
+
+// 仅在真实 HOME 下实际存在对应工具目录且父环境未设置该变量时才回填，避免向宿主注入不存在的硬编码路径
 export function buildToolHomeEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  options: ToolHomeEnvOptions = {},
 ): Record<string, string> {
+  if (options.autoDetectExistingToolHomes === false) {
+    return {};
+  }
+
+  const exists = options.exists ?? existsSync;
   const win = platform === "win32";
   const p = win ? path.win32 : path.posix;
-  const home = namedEnv(baseEnv, win ? "USERPROFILE" : "HOME", win) || os.homedir();
-  const xdg = (name: string, ...dflt: string[]) => namedEnv(baseEnv, name, win) || p.join(home, ...dflt);
+  const home = resolveRealHome(baseEnv, platform);
+  const xdg = (name: string, ...dflt: string[]) => namedEnv(baseEnv, name, win).trim() || p.join(home, ...dflt);
 
-  const out: Record<string, string> = {
-    MISE_CONFIG_DIR: p.join(xdg("XDG_CONFIG_HOME", ".config"), "mise"),
-    MISE_STATE_DIR: p.join(xdg("XDG_STATE_HOME", ".local", "state"), "mise"),
-    RUSTUP_HOME: p.join(home, ".rustup"),
-    CARGO_HOME: p.join(home, ".cargo"),
+  const out: Record<string, string> = {};
+  const setIfMissingAndExists = (key: string, candidatePath: string): boolean => {
+    if (namedEnv(baseEnv, key, win)) return false;
+    if (!exists(candidatePath)) return false;
+    out[key] = candidatePath;
+    return true;
   };
 
+  const hasMiseConfig = setIfMissingAndExists("MISE_CONFIG_DIR", p.join(xdg("XDG_CONFIG_HOME", ".config"), "mise"));
+  const hasMiseState = setIfMissingAndExists("MISE_STATE_DIR", p.join(xdg("XDG_STATE_HOME", ".local", "state"), "mise"));
+  setIfMissingAndExists("RUSTUP_HOME", p.join(home, ".rustup"));
+  setIfMissingAndExists("CARGO_HOME", p.join(home, ".cargo"));
+
+  let hasMiseOther = false;
   if (!win) {
     const cacheRoot =
       platform === "darwin"
         ? xdg("XDG_CACHE_HOME", "Library", "Caches")
         : xdg("XDG_CACHE_HOME", ".cache");
-    Object.assign(out, {
-      MISE_DATA_DIR: p.join(xdg("XDG_DATA_HOME", ".local", "share"), "mise"),
-      MISE_CACHE_DIR: p.join(cacheRoot, "mise"),
-      MISE_TILDE_HOME: home,
-      ASDF_DATA_DIR: p.join(home, ".asdf"),
-      ASDF_CONFIG_FILE: p.join(home, ".asdfrc"),
-      VOLTA_HOME: p.join(home, ".volta"),
-      PYENV_ROOT: p.join(home, ".pyenv"),
-      RBENV_ROOT: p.join(home, ".rbenv"),
-      NODENV_ROOT: p.join(home, ".nodenv"),
-    });
+    const hasMiseData = setIfMissingAndExists("MISE_DATA_DIR", p.join(xdg("XDG_DATA_HOME", ".local", "share"), "mise"));
+    const hasMiseCache = setIfMissingAndExists("MISE_CACHE_DIR", p.join(cacheRoot, "mise"));
+    hasMiseOther = hasMiseData || hasMiseCache;
+
+    setIfMissingAndExists("ASDF_DATA_DIR", p.join(home, ".asdf"));
+    setIfMissingAndExists("ASDF_CONFIG_FILE", p.join(home, ".asdfrc"));
+    setIfMissingAndExists("VOLTA_HOME", p.join(home, ".volta"));
+    setIfMissingAndExists("PYENV_ROOT", p.join(home, ".pyenv"));
+    setIfMissingAndExists("RBENV_ROOT", p.join(home, ".rbenv"));
+    setIfMissingAndExists("NODENV_ROOT", p.join(home, ".nodenv"));
+
+    if (!namedEnv(baseEnv, "MISE_TILDE_HOME", win) && (hasMiseConfig || hasMiseState || hasMiseOther)) {
+      out.MISE_TILDE_HOME = home;
+    }
   }
 
-  for (const name of Object.keys(out)) {
-    if (namedEnv(baseEnv, name, win)) {
-      delete out[name];
-    }
+  return out;
+}
+
+export function buildCustomBackfillEnv(
+  customEnv: Record<string, string> | undefined,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  if (!customEnv) return {};
+  const realHome = resolveRealHome(baseEnv, platform);
+  const out: Record<string, string> = {};
+  for (const [rawKey, rawValue] of Object.entries(customEnv)) {
+    const key = rawKey.trim();
+    if (!key || typeof rawValue !== "string") continue;
+    const value = rawValue.trim();
+    if (!value) continue;
+    out[key] = expandRealHomeTemplate(value, realHome, platform);
   }
   return out;
 }
@@ -92,18 +181,23 @@ export function buildAgyAccountEnv(
   account: { isDefault: boolean; home: string },
   baseEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  options: AgyAccountEnvOptions = {},
 ): NodeJS.ProcessEnv {
   const disableAutoUpdate = baseEnv.AGY_CLI_DISABLE_AUTO_UPDATE ?? "true";
+  const customVars = buildCustomBackfillEnv(options.customEnv, baseEnv, platform);
+
   if (account.isDefault) {
     return {
       ...baseEnv,
+      ...customVars,
       AGY_CLI_DISABLE_AUTO_UPDATE: disableAutoUpdate,
     };
   }
 
   return {
     ...baseEnv,
-    ...buildToolHomeEnv(baseEnv, platform),
+    ...buildToolHomeEnv(baseEnv, platform, options),
+    ...customVars,
     HOME: account.home,
     ...(platform === "win32" ? { USERPROFILE: account.home } : {}),
     // 伪造 SSH_CONNECTION 强制 agy 跳过共享系统钥匙串，改用账号 HOME 下的 token 文件

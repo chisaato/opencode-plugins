@@ -2,17 +2,22 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
+  resolveConfigFilePath,
+  resolveEffectiveAccountConfig,
+  writeAccountConfigFile,
+} from "./config.ts";
+import {
   buildAgyAccountEnv,
   buildLoginCommand,
-  resolveAccountsDir,
   resolveRealHome,
-  resolveStateRoot,
 } from "./env.ts";
 import { inspectAccountStatus } from "./inspect.ts";
 import {
   ACCOUNTS_STATE_VERSION,
   DEFAULT_ACCOUNT_ID,
   DEFAULT_ACCOUNT_LABEL,
+  type AgyAccountConfigFile,
+  type AgyAccountConfigView,
   type AgyAccountRecord,
   type AgyAccountStateFile,
   type AgyAccountView,
@@ -23,6 +28,11 @@ import {
 
 export interface AgyAccountStoreOptions {
   stateDir?: string;
+  configFilePath?: string;
+  storageDir?: string;
+  autoDetectExistingToolHomes?: boolean;
+  customEnv?: Record<string, string>;
+  exists?: (candidatePath: string) => boolean;
   baseEnv?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
 }
@@ -46,22 +56,65 @@ function createEmptyState(): AgyAccountStateFile {
 }
 
 export class AgyAccountStore {
-  readonly stateDir: string;
-  readonly stateFilePath: string;
-  readonly accountsDir: string;
+  private readonly fixedStateDir?: string;
+  private readonly configFilePathOverride?: string;
+  private readonly storageDirOverride?: string;
+  private readonly autoDetectOverride?: boolean;
+  private readonly customEnvOverride?: Record<string, string>;
+  private readonly existsFn?: (candidatePath: string) => boolean;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly platform: NodeJS.Platform;
 
   constructor(options: AgyAccountStoreOptions = {}) {
     this.baseEnv = options.baseEnv ?? process.env;
     this.platform = options.platform ?? process.platform;
-    this.stateDir = options.stateDir
-      ? path.resolve(options.stateDir)
-      : resolveStateRoot(this.baseEnv, this.platform);
-    this.stateFilePath = path.join(this.stateDir, "accounts.json");
-    this.accountsDir = options.stateDir
-      ? path.join(this.stateDir, "accounts")
-      : resolveAccountsDir(this.baseEnv, this.platform);
+    this.fixedStateDir = options.stateDir ? path.resolve(options.stateDir) : undefined;
+    this.configFilePathOverride = options.configFilePath
+      ? path.resolve(options.configFilePath)
+      : undefined;
+    this.storageDirOverride = options.storageDir;
+    this.autoDetectOverride = options.autoDetectExistingToolHomes;
+    this.customEnvOverride = options.customEnv;
+    this.existsFn = options.exists;
+  }
+
+  getConfig(): AgyAccountConfigView {
+    const fallbackConfigPath = this.fixedStateDir
+      ? path.join(this.fixedStateDir, "opencode-agy-acp.json")
+      : resolveConfigFilePath(this.baseEnv, this.platform);
+    const config = resolveEffectiveAccountConfig({
+      baseEnv: this.baseEnv,
+      platform: this.platform,
+      configFilePath: this.configFilePathOverride ?? fallbackConfigPath,
+      storageDir: this.storageDirOverride,
+      autoDetectExistingToolHomes: this.autoDetectOverride,
+      customEnv: this.customEnvOverride,
+    });
+    if (this.fixedStateDir) {
+      return {
+        ...config,
+        resolvedStorageDir: this.fixedStateDir,
+      };
+    }
+    return config;
+  }
+
+  updateConfig(patch: AgyAccountConfigFile): AgyAccountConfigView {
+    const cfg = this.getConfig();
+    writeAccountConfigFile(cfg.configFilePath, patch);
+    return this.getConfig();
+  }
+
+  get stateDir(): string {
+    return this.fixedStateDir ?? this.getConfig().resolvedStorageDir;
+  }
+
+  get stateFilePath(): string {
+    return path.join(this.stateDir, "accounts.json");
+  }
+
+  get accountsDir(): string {
+    return path.join(this.stateDir, "accounts");
   }
 
   readState(): AgyAccountStateFile {
@@ -101,10 +154,12 @@ export class AgyAccountStore {
   }
 
   private writeState(state: AgyAccountStateFile): void {
-    mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
-    const tmpPath = `${this.stateFilePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    const dir = this.stateDir;
+    const targetFile = path.join(dir, "accounts.json");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${targetFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    renameSync(tmpPath, this.stateFilePath);
+    renameSync(tmpPath, targetFile);
   }
 
   listAccounts(nowMs = Date.now()): AgyAccountView[] {
@@ -149,9 +204,15 @@ export class AgyAccountStore {
 
   resolveAccount(idOrLabel?: string): ResolvedAgyAccount {
     const state = this.readState();
+    const cfg = this.getConfig();
     const targetQuery = idOrLabel?.trim();
     const lookupKey = targetQuery || state.activeAccountId;
     const realHome = resolveRealHome(this.baseEnv, this.platform);
+    const envOpts = {
+      autoDetectExistingToolHomes: cfg.autoDetectExistingToolHomes,
+      customEnv: cfg.env,
+      exists: this.existsFn,
+    };
 
     if (!lookupKey || lookupKey === DEFAULT_ACCOUNT_ID) {
       return {
@@ -159,7 +220,7 @@ export class AgyAccountStore {
         label: DEFAULT_ACCOUNT_LABEL,
         isDefault: true,
         home: realHome,
-        env: buildAgyAccountEnv({ isDefault: true, home: realHome }, this.baseEnv, this.platform),
+        env: buildAgyAccountEnv({ isDefault: true, home: realHome }, this.baseEnv, this.platform, envOpts),
         loginCommand: buildLoginCommand({ isDefault: true, home: realHome }),
       };
     }
@@ -178,7 +239,7 @@ export class AgyAccountStore {
         label: DEFAULT_ACCOUNT_LABEL,
         isDefault: true,
         home: realHome,
-        env: buildAgyAccountEnv({ isDefault: true, home: realHome }, this.baseEnv, this.platform),
+        env: buildAgyAccountEnv({ isDefault: true, home: realHome }, this.baseEnv, this.platform, envOpts),
         loginCommand: buildLoginCommand({ isDefault: true, home: realHome }),
       };
     }
@@ -188,7 +249,7 @@ export class AgyAccountStore {
       label: matched.label,
       isDefault: false,
       home: matched.home,
-      env: buildAgyAccountEnv({ isDefault: false, home: matched.home }, this.baseEnv, this.platform),
+      env: buildAgyAccountEnv({ isDefault: false, home: matched.home }, this.baseEnv, this.platform, envOpts),
       loginCommand: buildLoginCommand({ isDefault: false, home: matched.home }),
     };
   }
@@ -324,6 +385,6 @@ export class AgyAccountStore {
   }
 }
 
-export function createDefaultAccountStore(): AgyAccountStore {
-  return new AgyAccountStore();
+export function createDefaultAccountStore(options?: AgyAccountStoreOptions): AgyAccountStore {
+  return new AgyAccountStore(options);
 }

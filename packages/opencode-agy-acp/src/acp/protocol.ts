@@ -22,6 +22,8 @@ export interface AgyTurnUsage {
   cachedReadTokens?: number;
   cachedWriteTokens?: number;
   thoughtTokens?: number;
+  // 来自 ACP usage_update.used 的真实当前上下文窗口占用，用于避免多步工具调用累加导致的上下文百分比虚高
+  contextUsedTokens?: number;
 }
 
 export interface AgyPromptCallbacks {

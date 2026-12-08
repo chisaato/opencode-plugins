@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "@misakacloud/openchamber-agy-acp",
+  "version": "0.1.0",
+  "description": "OpenChamber companion extension for managing isolated Antigravity (agy) ACP accounts",
+  "type": "module",
+  "files": [
+    "panel/index.html",
+    "panel/main.js",
+    "status/index.html",
+    "status/main.js",
+    "service/main.js",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "bun scripts/build.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check:guest": "bunx openchamber-guest-check ."
+  },
+  "keywords": [
+    "openchamber",
+    "openchamber-extension",
+    "opencode",
+    "antigravity",
+    "agy",
+    "acp"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@misakacloud/opencode-agy-acp": "workspace:*",
+    "@openchamber/sdk": "^2.7.3",
+    "@types/bun": "latest",
+    "@types/node": "^25.6.0",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.5"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=1.22.0"
+    },
+    "id": "opencode-agy-acp",
+    "name": "Antigravity Accounts",
+    "icon": "user",
+    "contributes": {
+      "panel": {
+        "entry": "panel/index.html"
+      },
+      "statusSection": {
+        "entry": "status/index.html",
+        "title": "Antigravity Account",
+        "height": 164,
+        "defaultExpanded": true,
+        "requiresProject": false
+      },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host"
+      },
+      "attach": false
+    }
+  }
+}

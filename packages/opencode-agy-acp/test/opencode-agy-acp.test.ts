@@ -1,6 +1,12 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AgyAccountStore } from "../src/accounts/index.ts";
 import { AgyAcpClient } from "../src/acp/client.ts";
+import { AgySessionPool } from "../src/acp/pool.ts";
 import { extractExecutorError, normalizeThoughtLevel } from "../src/acp/protocol.ts";
+import { executeAccountCommandArgs } from "../src/command.ts";
 import { RELAYED_SUBAGENT_TOOL_CALL_RE } from "../src/constants.ts";
 import {
   describeSignInContext,
@@ -170,15 +176,82 @@ describe("OpenAI codec", () => {
     ]);
   });
 
-  it("extracts system prompt and last user message", () => {
+  it("extracts system prompt and merges all trailing user messages after last assistant", () => {
     const payload = extractPromptPayload([
       { role: "system", content: "sys-1" },
       { role: "user", content: "first" },
       { role: "assistant", content: "reply" },
+      { role: "user", content: "<hindsight_memory>ctx</hindsight_memory>" },
       { role: "user", content: "second" },
     ]);
     expect(payload.systemPrompt).toBe("sys-1");
-    expect(payload.userBlocks).toEqual([{ type: "text", text: "second" }]);
+    expect(payload.userBlocks).toEqual([
+      { type: "text", text: "<hindsight_memory>ctx</hindsight_memory>" },
+      { type: "text", text: "second" },
+    ]);
+  });
+
+  it("isolates pooled sessions by account ID", async () => {
+    const pool = new AgySessionPool();
+    const seenAccounts: Array<string | undefined> = [];
+
+    await pool.runInSession(
+      "sess-shared",
+      "/tmp/project",
+      false,
+      async (client) => {
+        const acct = (client as unknown as { account?: { id: string } }).account;
+        seenAccounts.push(acct?.id);
+      },
+      {
+        id: "acct-a",
+        label: "A",
+        isDefault: false,
+        home: "/tmp/a",
+        env: {},
+        loginCommand: "agy acp --login",
+      },
+    );
+
+    await pool.runInSession(
+      "sess-shared",
+      "/tmp/project",
+      false,
+      async (client) => {
+        const acct = (client as unknown as { account?: { id: string } }).account;
+        seenAccounts.push(acct?.id);
+      },
+      {
+        id: "acct-b",
+        label: "B",
+        isDefault: false,
+        home: "/tmp/b",
+        env: {},
+        loginCommand: "agy acp --login",
+      },
+    );
+
+    expect(seenAccounts).toEqual(["acct-a", "acct-b"]);
+    await pool.closeAll();
+  });
+
+  it("handles /agy-account command subcommands", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "agy-cmd-"));
+    try {
+      const store = new AgyAccountStore({ stateDir: dir, baseEnv: { HOME: dir } });
+      const added = executeAccountCommandArgs("add Work", store);
+      expect(added.text).toContain("Work");
+      expect(added.text).toContain("agy acp --login");
+
+      const used = executeAccountCommandArgs("use Work", store);
+      expect(used.changedActiveId).toBeTruthy();
+      expect(used.text).toContain("Work");
+
+      const listed = executeAccountCommandArgs("list", store);
+      expect(listed.text).toContain("* Work");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("builds completion response with resolved model name", () => {
@@ -210,5 +283,37 @@ describe("OpenAI codec", () => {
         reasoning_tokens: 51,
       },
     });
+  });
+
+  it("normalizes non-cached inputTokens < cachedReadTokens and caps multi-step usage by contextUsedTokens", () => {
+    expect(
+      toOpenAIUsage({
+        inputTokens: 2000,
+        outputTokens: 100,
+        totalTokens: 2100,
+        cachedReadTokens: 8000,
+      }),
+    ).toEqual({
+      prompt_tokens: 10000,
+      completion_tokens: 100,
+      total_tokens: 10100,
+      prompt_tokens_details: {
+        cached_tokens: 8000,
+      },
+    });
+
+    const multiStep = toOpenAIUsage({
+      inputTokens: 5000,
+      outputTokens: 2616,
+      totalTokens: 1_384_391,
+      cachedReadTokens: 1_376_775,
+      thoughtTokens: 3253,
+      contextUsedTokens: 140_000,
+    });
+    expect(multiStep?.prompt_tokens).toBe(140_000);
+    expect(multiStep?.completion_tokens).toBe(2616);
+    expect(multiStep?.total_tokens).toBe(142_616);
+    expect(multiStep?.prompt_tokens_details?.cached_tokens).toBeLessThanOrEqual(140_000);
+    expect(multiStep?.prompt_tokens_details?.cached_tokens).toBeGreaterThan(130_000);
   });
 });

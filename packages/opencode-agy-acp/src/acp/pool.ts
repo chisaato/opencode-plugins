@@ -2,6 +2,18 @@ import type { ResolvedAgyAccount } from "../accounts/index.ts";
 import { DEFAULT_ACCOUNT_ID } from "../accounts/index.ts";
 import { log } from "../log.ts";
 import { AgyAcpClient } from "./client.ts";
+import type { AgySessionBindingStore } from "./session-map.ts";
+
+export interface AgyLaunchOverrides {
+  extraArgs?: string[];
+  extraEnv?: Record<string, string>;
+}
+
+export interface AgySessionPoolOptions {
+  command?: string;
+  bindingStore?: AgySessionBindingStore;
+  prepareLaunch?: (account?: ResolvedAgyAccount) => AgyLaunchOverrides;
+}
 
 interface PoolEntry {
   client: AgyAcpClient;
@@ -16,9 +28,17 @@ export class AgySessionPool {
   private readonly sessions = new Map<string, Map<string, Map<string, PoolEntry>>>();
   private reaper: NodeJS.Timeout | null = null;
   private readonly command: string;
+  private readonly bindingStore?: AgySessionBindingStore;
+  private readonly prepareLaunch?: (account?: ResolvedAgyAccount) => AgyLaunchOverrides;
 
-  constructor(command = "agy") {
-    this.command = command;
+  constructor(optionsOrCommand: string | AgySessionPoolOptions = {}) {
+    if (typeof optionsOrCommand === "string") {
+      this.command = optionsOrCommand;
+    } else {
+      this.command = optionsOrCommand.command ?? "agy";
+      this.bindingStore = optionsOrCommand.bindingStore;
+      this.prepareLaunch = optionsOrCommand.prepareLaunch;
+    }
   }
 
   private ensureReaper(): void {
@@ -56,8 +76,15 @@ export class AgySessionPool {
     fn: (client: AgyAcpClient) => Promise<T>,
     account?: ResolvedAgyAccount,
   ): Promise<T> {
+    const launch = this.prepareLaunch?.(account) ?? {};
+
     if (isolated || !sessionKey) {
-      const ephemeral = new AgyAcpClient(cwd, { command: this.command, account });
+      const ephemeral = new AgyAcpClient(cwd, {
+        command: this.command,
+        account,
+        extraArgs: launch.extraArgs,
+        extraEnv: launch.extraEnv,
+      });
       try {
         return await fn(ephemeral);
       } finally {
@@ -80,8 +107,22 @@ export class AgySessionPool {
 
     let entry = byCwd.get(cwd);
     if (!entry || !entry.client.isAlive) {
+      const persistedSessionId = this.bindingStore
+        ? await this.bindingStore.get(accountId, sessionKey, cwd)
+        : undefined;
+      const bindingStore = this.bindingStore;
+
       entry = {
-        client: new AgyAcpClient(cwd, { command: this.command, account }),
+        client: new AgyAcpClient(cwd, {
+          command: this.command,
+          account,
+          persistedSessionId,
+          onSessionCreated: bindingStore
+            ? (agySessionId) => bindingStore.set(accountId, sessionKey, cwd, agySessionId)
+            : undefined,
+          extraArgs: launch.extraArgs,
+          extraEnv: launch.extraEnv,
+        }),
         lastUsedAt: Date.now(),
         chain: Promise.resolve(),
       };
