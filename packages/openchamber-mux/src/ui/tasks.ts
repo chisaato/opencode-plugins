@@ -32,6 +32,24 @@ export function sourceLabel(source?: TriggerSource): string {
   return ""
 }
 
+export function taskOwnership(task: ManagedTask): string {
+  return [sourceLabel(task.source), task.sessionId && `session ${task.sessionId.slice(0, 12)}`].filter(Boolean).join(" · ")
+}
+
+export function taskCommandText(task: ManagedTask): string {
+  return `原命令: $ ${task.command}`
+    + (task.runningCommand ? ` · 当前前台: ${task.runningCommand}` : "")
+}
+
+export function taskStatusLabel(task: ManagedTask): string {
+  return task.shell ? "原命令已结束，当前为驻留 shell" : statusMeta(task.status).label
+}
+
+/** pane 可附加，或声明了日志文件时，仍可读取日志。 */
+export function canReadLogs(task: TaskView): boolean {
+  return isAttachable(task) || Boolean(task.logPath)
+}
+
 export function backendLabel(backend: MuxBackend | null): string {
   if (!backend) return "未检测到复用器"
   return backend.kind

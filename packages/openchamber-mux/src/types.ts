@@ -7,6 +7,7 @@ import type {
   ServiceAction,
   TaskRole,
   TaskStatus,
+  TaskLogSource,
 } from "@misakacloud/opencode-mux-core"
 
 export interface TaskView extends ManagedTask {
@@ -16,6 +17,10 @@ export interface TaskView extends ManagedTask {
 export interface HealthResponse {
   ok: true
   backend: MuxBackend | null
+  stateDir: string
+  cwd: string
+  version: string
+  capabilities: { residentShell: boolean }
 }
 
 export interface TasksResponse {
@@ -27,6 +32,7 @@ export interface RunBuildBody {
   name: string
   command: string
   cwd: string
+  logPath?: string
   wait?: boolean
   timeoutMs?: number
   tailLines?: number
@@ -43,6 +49,7 @@ export interface ServiceActionBody {
   action: ServiceAction
   name: string
   cwd: string
+  logPath?: string
   command?: string
   restartIfRunning?: boolean
   force?: boolean
@@ -70,6 +77,7 @@ export interface LogsResponse {
   exitCode?: number
   tail: string
   attachCommand: string
+  sources: TaskLogSource[]
 }
 
 export interface InputBody {

@@ -41,7 +41,10 @@ import {
   roleLabel,
   shortPath,
   sortTasks,
-  sourceLabel,
+  taskOwnership,
+  taskCommandText,
+  taskStatusLabel,
+  canReadLogs,
   statusMeta,
   summarizeTasks,
 } from "../src/ui/tasks"
@@ -2232,7 +2235,7 @@ if (root) {
       nameEl.title = task.name
 
       rolePill.textContent = roleLabel(task.role)
-      statusBadge.update({ label: meta.label, tone: meta.tone })
+      statusBadge.update({ label: taskStatusLabel(task), tone: meta.tone })
 
       if (task.exitCode !== undefined && !isRunning) {
         exitPill.hidden = false
@@ -2249,7 +2252,7 @@ if (root) {
         restartSpan.hidden = true
       }
 
-      const srcText = sourceLabel(task.source)
+      const srcText = taskOwnership(task)
       if (srcText) {
         sourceSpan.hidden = false
         sourceSpan.textContent = srcText
@@ -2267,8 +2270,8 @@ if (root) {
         cwdSpan.hidden = true
       }
 
-      cmdEl.textContent = `$ ${task.command}`
-      cmdEl.title = task.command
+      cmdEl.textContent = taskCommandText(task)
+      cmdEl.title = [taskOwnership(task), taskCommandText(task)].filter(Boolean).join("\n")
 
       actionsEl.hidden = confirmingRemove
       confirmBar.hidden = !confirmingRemove
@@ -2441,7 +2444,7 @@ if (root) {
     render()
     if (changed) {
       const target = getSelectedTask()
-      if (target && isAttachable(target)) {
+      if (target && canReadLogs(target)) {
         void fetchSelectedLogs(target.id)
       }
     }
@@ -2503,7 +2506,7 @@ if (root) {
     inspectorDot.dataset.status = target.status
     inspectorName.textContent = target.name
     inspectorRolePill.textContent = roleLabel(target.role)
-    inspectorStatusBadge.update({ label: meta.label, tone: meta.tone })
+    inspectorStatusBadge.update({ label: taskStatusLabel(target), tone: meta.tone })
 
     if (target.exitCode !== undefined && !isRunning) {
       inspectorExitPill.hidden = false
@@ -2520,7 +2523,7 @@ if (root) {
       inspectorRestartPill.hidden = true
     }
 
-    const src = sourceLabel(target.source)
+    const src = taskOwnership(target)
     if (src) {
       inspectorSourcePill.hidden = false
       inspectorSourcePill.textContent = src
@@ -2579,7 +2582,7 @@ if (root) {
       })
     }
 
-    inspectorCmdEl.textContent = `$ ${target.command}`
+    inspectorCmdEl.textContent = taskCommandText(target)
 
     metaGridEl.textContent = ""
     const items: Array<[string, string]> = [
@@ -2608,10 +2611,10 @@ if (root) {
 
     refreshLogsBtn.update({
       loading: logLoading,
-      disabled: !attachable,
+      disabled: !canReadLogs(target),
     })
 
-    if (!attachable) {
+    if (!canReadLogs(target)) {
       logViewport.setContent("", {
         emptyText: "终端窗格已销毁，无法读取实时日志。点击上方「重试 / 启动」可重新创建终端。",
       })
@@ -2750,7 +2753,7 @@ if (root) {
         lastLogText = ""
         lastLogError = ""
         logViewport.resetPin()
-        if (isAttachable(visibleTasks[0])) {
+        if (canReadLogs(visibleTasks[0])) {
           void fetchSelectedLogs(visibleTasks[0].id)
         }
       }
@@ -2887,7 +2890,7 @@ if (root) {
         }
 
         const target = getSelectedTask()
-        if (target && isAttachable(target) && (autoRefreshLogs || lastLogTaskId !== target.id)) {
+        if (target && canReadLogs(target) && (autoRefreshLogs || lastLogTaskId !== target.id)) {
           try {
             const logs = await client.getLogs(target.id, logLines)
             if (stale()) return

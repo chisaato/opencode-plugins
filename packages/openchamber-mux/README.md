@@ -124,10 +124,10 @@ OpenChamber 服务只监听服务端 `127.0.0.1`，使用宿主注入的 Bearer 
 
 | 工具 | 参数与默认值 | 示例及结果 |
 | --- | --- | --- |
-| `mux_run_build` | 必填 `name:string`、`command:string`；可选 `cwd:string`（当前项目）、`wait:boolean`（`true`）、`timeoutMs:integer`（120000，覆盖等待时限）、`tailLines:integer`（80）。 | `{"name":"检查","command":"bun run typecheck","wait":false}`；返回状态、退出码（可为 `null`）、`timedOut`、日志尾部、附加命令；等待超时不终止 pane。 |
-| `mux_service` | 必填 `action:"start" \| "restart" \| "stop" \| "status" \| "remove"`、`name:string`；可选 `command:string`（新服务必填；已有服务重启可沿用）、`cwd`（当前项目）、`restartIfRunning:boolean`（`false`；只用于 `start`）、`force:boolean`（`false`；停止超时后是否强停）、`timeoutMs:integer`（停止默认 2000）、`tailLines:integer`（30）。 | `{"action":"start","name":"开发服务","command":"npm run dev"}`；按名称及目录管理后台服务，`remove` 同时删除 pane 和记录。 |
+| `mux_run_build` | 必填 `name:string`、`command:string`；可选 `cwd:string`（当前项目）、`logPath:string`（显式日志文件，相对路径绑定创建时 cwd）、`wait:boolean`（`true`）、`timeoutMs:integer`（120000，覆盖等待时限）、`tailLines:integer`（80）。 | `{"name":"检查","command":"bun run typecheck","wait":false}`；返回状态、退出码（可为 `null`）、`timedOut`、日志尾部、附加命令；等待超时不终止 pane。 |
+| `mux_service` | 必填 `action:"start" \| "restart" \| "stop" \| "status" \| "remove"`、`name:string`；可选 `command:string`（新服务必填；已有服务重启可沿用）、`cwd`（当前项目）、`logPath:string`（显式日志文件）、`restartIfRunning:boolean`（`false`；只用于 `start`）、`force:boolean`（`false`；停止超时后是否强停）、`timeoutMs:integer`（停止默认 2000）、`tailLines:integer`（30）。 | `{"action":"start","name":"开发服务","command":"npm run dev"}`；按名称及目录管理后台服务，`remove` 同时删除 pane 和记录。 |
 | `mux_restart` | 必须指定 `id` 或 `name`；可选 `role:"build" \| "service"`、`cwd`、`command:string`（覆盖原命令）、`tailLines:integer`（30）。 | `{"id":"<任务 ID>"}`；重启已有构建/服务，返回新状态和尾部日志。 |
-| `mux_logs` | 必须指定 `id` 或 `name`；可选 `role`、`cwd`、`lines:integer`（100）。 | `{"id":"<任务 ID>","lines":200}`；读取 pane 最近日志。 |
+| `mux_logs` | 必须指定 `id` 或 `name`；可选 `role`、`cwd`、`lines:integer`（100）。 | `{"id":"<任务 ID>","lines":200}`；读取 pane 最近日志；声明 `logPath` 时同时返回文件尾读并标注来源。 |
 | `mux_input` | 必填 `input:string`（可为空，仅发回车），并指定 `id` 或 `name`；可选 `role`、`cwd`、`enter:boolean`（`true`）。 | `{"id":"<任务 ID>","input":"git status","enter":false}`；向仍活着的 pane 发送字面文本，含退出后驻留的 shell；`false` 不发送回车。 |
 | `mux_remove` | 单任务必须指定 `id` 或 `name`（可选 `role`、`cwd`）；可选 `session:boolean`（`false`）。`session:true` 时仅 `cwd` 定位会话（默认当前项目）。 | `{"id":"<任务 ID>"}` 移除单任务；`{"session":true,"cwd":"."}` 关闭整个会话并清理其记录。 |
 | `mux_clean_history` | 可选 `cwd`（当前项目）、`retentionDays`（7）、`includeShell`（`false`）；确认时传入预览给出的 `candidates`。 | `{}` 预览。确认时保留相同的筛选参数；预览后重启或状态变化的任务会跳过。 |
@@ -195,9 +195,9 @@ OpenChamber 服务只监听服务端 `127.0.0.1`，使用宿主注入的 Bearer 
 
 | 方法与路径 | 请求体 / 查询参数 | 成功响应（JSON） |
 | --- | --- | --- |
-| `GET /health` | 无 | `{"ok":true,"backend":{...}}`；未找到后端时 `backend:null`。 |
+| `GET /health` | 无 | `{"ok":true,"backend":{...},"stateDir":"...","cwd":"...","version":"...","capabilities":{"residentShell":true}}`；未找到后端时 `backend:null`。`stateDir`/`cwd` 用于辨认插件与扩展是否连到同一注册表。 |
 | `GET /tasks` | 查询 `cwd?`、`role?=build\|service`、`status?=running\|succeeded\|failed\|stopped\|gone` | `{"tasks":[TaskView,...],"backend":{...}\|null}`；无后端时任务列表为空。 |
-| `POST /builds` | `{"name":"检查","command":"bun run typecheck","cwd":"/path/to/project","wait":false,"timeoutMs":15000,"tailLines":80}`；后三项可选，`wait` 默认 `false`；等待时 `timeoutMs` 最多 15000 ms（省略亦为 15000）。 | `{"ok":true,"task":TaskView,"tail":"...","timedOut":false}`；`wait:false` 的 `ok` 仅表示启动成功。 |
+| `POST /builds` | `{"name":"检查","command":"bun run typecheck","cwd":"/path/to/project","logPath":"build.log","wait":false,"timeoutMs":15000,"tailLines":80}`；`logPath` 与后三项可选，`wait` 默认 `false`；等待时 `timeoutMs` 最多 15000 ms（省略亦为 15000）。 | `{"ok":true,"task":TaskView,"tail":"...","timedOut":false}`；`wait:false` 的 `ok` 仅表示启动成功。 |
 | `POST /services` | `{"action":"start","name":"开发服务","cwd":"/path/to/project","command":"npm run dev"}`；`action` 可为 `start/restart/stop/status/remove`；`command?`（新服务必填）、`restartIfRunning?`、`force?`、`timeoutMs?`。 | `{"ok":true,"task":TaskView,"timedOut":false}`；找不到时 `task` 可缺省、`ok:false`。 |
 | `POST /history/preview` | `{"cwd":"/path/to/project","includeShell":false,"retentionDays":7}`；后两项可选。 | `{"tasks":[ManagedTask,...]}`；不移除任务。 |
 | `POST /history/clean` | 沿用预览参数，增加 `candidates` 数组，逐项传回预览记录的 `id`、`updatedAt` 和 `restartCount`。 | `{"removed":["id"],"skipped":["id"],"failed":[{"id":"...","message":"..."}]}`。 |
@@ -206,7 +206,7 @@ OpenChamber 服务只监听服务端 `127.0.0.1`，使用宿主注入的 Bearer 
 | `POST /tasks/:id/restart` | `{"command":"新的命令"}`；`command?`，省略沿用旧命令。 | `{"ok":true,"task":TaskView}`，可带 `timedOut`。 |
 | `POST /tasks/:id/stop` | `{"force":false,"timeoutMs":2000}`；均可选；`force:true` 在停止超时后强制关闭 pane。 | `{"ok":true,"task":TaskView,"timedOut":false}`；超时未强停可返回 `ok:false,timedOut:true`。 |
 | `POST /tasks/:id/input` | `{"input":"rs","enter":true}`；`input` 必填但可为空，`enter?` 默认发送回车。 | `{"ok":true}`；非运行中的任务可能返回 409，不存在/无 pane 返回 404。 |
-| `GET /tasks/:id/logs` | 查询 `lines?`（默认 120，非负整数） | `{"id":"...","status":"succeeded","exitCode":0,"tail":"...","attachCommand":"..."}`；没有退出码时 `exitCode` 可缺省，无可读 pane 返回 404。 |
+| `GET /tasks/:id/logs` | 查询 `lines?`（默认 120，非负整数） | `{"id":"...","status":"succeeded","exitCode":0,"tail":"...","attachCommand":"...","sources":[{"kind":"pane","label":"..."}]}`；没有退出码时 `exitCode` 可缺省，无可读 pane 且未声明文件日志返回 404；声明 `logPath` 的任务在 pane 消失后仍返回文件来源。 |
 | `POST /session/close` | `{"cwd":"/path/to/project"}`（必填） | `{"ok":true,"removed":2,"sessionName":"oc-project-..."}`；关闭整个项目复用器会话、删除记录并使已附加终端脱离。 |
 
 如果需要用终端在**本机且已通过宿主安全获得凭据**的环境调试（不要把实际 token 粘贴给 AI），以下命令可复制执行；日常操作优先使用面板与工具：

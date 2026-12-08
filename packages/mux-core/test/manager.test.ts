@@ -121,6 +121,15 @@ describe("mux manager", () => {
     await rm(dir, { recursive: true, force: true })
   })
 
+  it("reads declared files on psmux without introducing POSIX logging features", async () => {
+    const windows = createMuxManager({ runner: fake.runner, backend: { kind: "psmux", platform: "win32" }, stateDir: dir })
+    await writeFile(join(dir, "build.log"), "platform-independent\n")
+    const result = await windows.runBuild({ name: "file", cwd: dir, command: "exit 7", logPath: "build.log" })
+    expect(result.task).toMatchObject({ logPath: join(dir, "build.log"), status: "failed", exitCode: 7 })
+    expect((await windows.readLogs(result.task.id)).tail).toContain("platform-independent")
+    expect(fake.calls.some((args) => args.includes("pipe-pane"))).toBe(false)
+  })
+
   it("lists manual panes with session and cwd filters, adopts once, and preserves intended commands on input restart", async () => {
     fake.panes.set("%900", { fields: {
       pane_id: "%900", session_name: "manual", pane_pid: "999999999", pane_current_path: identity.cwd,

@@ -43,10 +43,10 @@ OpenCode V2 插件：在独立的 tmux/psmux pane 中运行构建、测试和后
 
 | 工具 | 用途 |
 | --- | --- |
-| `mux_run_build` | 传入 `name`、`command` 运行构建或测试。默认等待结束并返回状态、退出码和日志；设 `wait: false` 可立即返回。 |
+| `mux_run_build` | 传入 `name`、`command` 运行构建或测试。默认等待结束并返回状态、退出码和日志；设 `wait: false` 可立即返回。可选 `logPath` 声明外部日志文件（相对路径绑定创建时 `cwd`），工具与面板会对该普通文件做有界尾读并标注来源。 |
 | `mux_service` | 按 `name` 和 `cwd` 管理服务：`start`、`restart`、`stop`、`status`、`remove`。新服务需要 `command`；`stop` 默认发送中断，设 `force: true` 可在停止超时后关闭 pane。 |
 | `mux_restart` | 通过 `id` 或名称重启构建或服务，可传入 `command` 替换原命令。 |
-| `mux_logs` | 读取最近的日志，默认 `100` 行，可用 `lines` 覆盖。 |
+| `mux_logs` | 读取最近的日志，默认 `100` 行，可用 `lines` 覆盖。默认来源是 pane 输出，不含调用方重定向到文件的内容；任务声明了 `logPath` 时同时返回该文件的有界尾读并标注来源。 |
 | `mux_input` | 向仍活着的 pane 发送文本，包括驻留的 shell。默认追加回车；`enter: false` 只发送文本。 |
 | `mux_remove` | 移除单个构建或服务。设 `session: true` 可关闭整个项目会话。 |
 | `mux_clean_history` | 预览或清理指定项目的历史任务，默认使用当前项目，只移除确认的任务。 |

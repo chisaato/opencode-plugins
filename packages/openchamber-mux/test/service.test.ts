@@ -16,6 +16,10 @@ const view = { ...task, attachCommand }
 
 function fakeManager() {
   return {
+    stateDir: "/local/state",
+    readLogs: vi.fn<MuxManager["readLogs"]>().mockResolvedValue({
+      tail: "external output", sources: [{ kind: "file", path: "/local/log", label: "日志文件 /local/log" }],
+    }),
     getBackend: vi.fn<MuxManager["getBackend"]>().mockResolvedValue(backend),
     listTasks: vi.fn<MuxManager["listTasks"]>().mockResolvedValue([task]),
     listPanes: vi.fn<MuxManager["listPanes"]>().mockResolvedValue([]),
@@ -80,12 +84,24 @@ describe("OpenChamber Mux HTTP service", () => {
   })
 
   it("reports healthy with the detected backend", async () => {
-    expect(await call("/health")).toEqual({ status: 200, body: { ok: true, backend } })
+    expect(await call("/health")).toMatchObject({ status: 200, body: { ok: true, backend, stateDir: "/local/state", cwd: process.cwd(), version: "0.1.0", capabilities: { residentShell: true } } })
+  })
+
+  it("returns explicit file sources even after the pane is gone, and accepts logPath at creation", async () => {
+    manager.listTasks.mockResolvedValue([{ ...task, status: "gone", logPath: "/local/log" }])
+    expect(await call(`/tasks/${task.id}/logs`)).toMatchObject({
+      status: 200, body: { status: "gone", tail: "external output", sources: [{ kind: "file", path: "/local/log" }] },
+    })
+    expect(manager.readLogs).toHaveBeenCalledWith(task.id, 120)
+    await post("/builds", { name: "log", command: "build > out.log", cwd: task.cwd, logPath: "out.log" })
+    expect(manager.runBuild).toHaveBeenCalledWith(expect.objectContaining({ logPath: "out.log" }))
+    await post("/services", { action: "start", name: "log", command: "serve", cwd: task.cwd, logPath: "serve.log" })
+    expect(manager.serviceAction).toHaveBeenCalledWith(expect.objectContaining({ logPath: "serve.log" }))
   })
 
   it("keeps the service ready and lists no tasks if neither backend is installed", async () => {
     manager.getBackend.mockRejectedValue(new MuxError("BACKEND_UNAVAILABLE", "Backend binary missing"))
-    expect(await call("/health")).toEqual({ status: 200, body: { ok: true, backend: null } })
+    expect(await call("/health")).toMatchObject({ status: 200, body: { ok: true, backend: null } })
     expect(await call("/tasks")).toEqual({ status: 200, body: { tasks: [], backend: null } })
     expect(manager.listTasks).not.toHaveBeenCalled()
     expect(manager.attachCommand).not.toHaveBeenCalled()
@@ -163,15 +179,19 @@ describe("OpenChamber Mux HTTP service", () => {
     expect(manager.removeTask).toHaveBeenCalledWith(task.id)
   })
 
-  it("captures logs with the default or requested line count and includes task metadata", async () => {
+  it("reads logs with the default or requested line count and includes task metadata", async () => {
     manager.listTasks.mockResolvedValue([{ ...task, status: "failed", exitCode: 7 }])
     const result = {
       status: 200,
-      body: { id: task.id, status: "failed", exitCode: 7, tail: "captured\noutput", attachCommand },
+      body: {
+        id: task.id, status: "failed", exitCode: 7, attachCommand, tail: "external output",
+        sources: [{ kind: "file", path: "/local/log", label: "日志文件 /local/log" }],
+      },
     }
     expect(await call(`/tasks/${task.id}/logs`)).toEqual(result)
     expect(await call(`/tasks/${task.id}/logs?lines=25`)).toEqual(result)
-    expect(manager.captureLogs.mock.calls).toEqual([[task.id, 120], [task.id, 25]])
+    expect(manager.readLogs.mock.calls).toEqual([[task.id, 120], [task.id, 25]])
+    expect(manager.captureLogs).not.toHaveBeenCalled()
   })
 
   it("sends literal input and an optional Enter, allowing an empty string for Enter alone", async () => {
@@ -189,13 +209,14 @@ describe("OpenChamber Mux HTTP service", () => {
     manager.removeTask.mockResolvedValueOnce({ ok: false })
     const error = new MuxError("TASK_NO_LIVE_PANE", "The target pane is unavailable")
     manager.sendInput.mockRejectedValueOnce(error)
-    manager.captureLogs.mockRejectedValueOnce(error)
     expect(await post(`/tasks/${id}/restart`)).toEqual(missing)
     expect(await post(`/tasks/${id}/stop`)).toEqual(missing)
     expect(await call(`/tasks/${id}`, { method: "DELETE" })).toEqual(missing)
     expect(await post(`/tasks/${id}/input`, { input: "x" })).toEqual(missingPane)
-    expect(await call(`/tasks/${id}/logs`)).toEqual(missingPane)
-    manager.captureLogs.mockRejectedValueOnce(new MuxCommandError("capture-pane", {
+    expect(await call(`/tasks/${id}/logs`)).toEqual(missing)
+    manager.readLogs.mockRejectedValueOnce(error)
+    expect(await call(`/tasks/${task.id}/logs`)).toEqual(missingPane)
+    manager.readLogs.mockRejectedValueOnce(new MuxCommandError("capture-pane", {
       exitCode: 1, stdout: "", stderr: "can't find pane: %1",
     }))
     expect(await call(`/tasks/${task.id}/logs`)).toEqual(missingPane)

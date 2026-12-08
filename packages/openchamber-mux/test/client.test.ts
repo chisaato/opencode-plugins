@@ -17,6 +17,21 @@ function mockClient(status: number, body: string) {
   return { client, serviceRequest }
 }
 
+describe("显式日志客户端", () => {
+  it("保留来源与降级字段并原样传递创建路径", async () => {
+    const response = {
+      id: "task", status: "failed", tail: "pane", attachCommand: "tmux attach",
+      sources: [{ kind: "file", label: "日志文件 /log", path: "/log", error: "ENOENT" }],
+    }
+    const { client, serviceRequest } = mockClient(200, JSON.stringify(response))
+    expect(await client.getLogs("task", 5)).toEqual(response)
+    expect(serviceRequest).toHaveBeenLastCalledWith({ method: "GET", path: "/tasks/task/logs", query: { lines: "5" }, body: undefined })
+    const input = { name: "build", command: "build > out.log", cwd: "/project", logPath: "out.log" }
+    await client.runBuild(input)
+    expect(serviceRequest).toHaveBeenLastCalledWith({ method: "POST", path: "/builds", query: undefined, body: JSON.stringify(input) })
+  })
+})
+
 describe("关闭会话客户端", () => {
   const body = { cwd: "/projects/with space" }
 

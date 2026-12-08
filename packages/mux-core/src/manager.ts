@@ -6,10 +6,11 @@ import { MuxError } from "./errors"
 import { withStateLock } from "./lock"
 import { createMuxState, isSafeTaskId } from "./state"
 import { createMuxClient } from "./tmux"
+import { PANE_LOG_LABEL, readLogTail } from "./logs"
 import type {
   AdoptPaneOptions, LivePaneInfo, ManagedPaneOptions, ManagedTask, MuxBackend, MuxManagerOptions, PaneFilter,
   RestartTaskOptions, RunBuildOptions, RunBuildResult, SendInputOptions, ServiceActionOptions,
-  ServiceActionResult, StopTaskOptions, TaskFilter, TaskIdentity, TaskRole,
+  ServiceActionResult, StopTaskOptions, TaskFilter, TaskIdentity, TaskLogSource, TaskLogs, TaskRole,
 } from "./types"
 
 const now = () => new Date().toISOString()
@@ -32,6 +33,12 @@ function duration(value: number, name: string, min = 0): number {
 
 function validateCommand(command: string): void {
   if (!command.trim() || command.includes("\0")) throw new Error("A non-empty mux command is required")
+}
+
+function validateLogPath(logPath: string | undefined): void {
+  if (logPath !== undefined && (!logPath.trim() || logPath.includes("\0"))) {
+    throw new Error("A non-empty logPath is required")
+  }
 }
 
 function statusFromPane(pane: LivePaneInfo, exitCode?: number, stopRequested = false): ManagedTask["status"] {
@@ -57,7 +64,7 @@ function sameRun(a: ManagedTask, b: ManagedTask): boolean {
 
 export function createMuxManager(options: MuxManagerOptions = {}) {
   const runner = options.runner ?? createCommandRunner()
-  const state = createMuxState(options.stateDir)
+  const state = createMuxState(options.stateDir && resolve(options.stateDir))
   const polling = duration(options.pollIntervalMs ?? 100, "pollIntervalMs", 1)
   let backendPromise: Promise<MuxBackend> | undefined
   async function detectBackend(): Promise<MuxBackend> {
@@ -242,6 +249,7 @@ export function createMuxManager(options: MuxManagerOptions = {}) {
     role: TaskRole, identity: TaskIdentity, command: string, existing?: ManagedTask, channel?: string,
   ): Promise<ManagedTask> {
     validateCommand(command)
+    validateLogPath(identity.logPath)
     if (!identity.name.trim() || identity.name.includes("\0")) throw new Error("A non-empty mux task name is required")
     const backend = await getBackend()
     const mux = await client()
@@ -266,6 +274,7 @@ export function createMuxManager(options: MuxManagerOptions = {}) {
     const timestamp = now()
     const task: ManagedTask = {
       id: meta.id, role, name: meta.name, cwd: meta.cwd, command, sessionId: meta.sessionId,
+      logPath: identity.logPath === undefined ? existing?.logPath : resolve(identity.cwd, identity.logPath),
       source: identity.source ?? existing?.source, muxKind: backend.kind, socketName: backend.socketName,
       muxSession: pane?.sessionName ?? meta.muxSession, paneId, panePid: pane?.panePid,
       runningCommand: pane?.foregroundCommand,
@@ -325,6 +334,16 @@ export function createMuxManager(options: MuxManagerOptions = {}) {
       const captured = await captureForRun(task, tailLines)
       if (captured.tail === undefined) task = captured.task ?? { ...task, status: "gone" }
       tail = captured.tail ?? ""
+      if (task.logPath && captured.tail !== undefined) {
+        const logged = await fileLogs(task.logPath, tailLines, tail)
+        const current = await observe(task.id)
+        if (current && sameRun(current, initial) && current.status !== "gone" && !current.forceStopped) {
+          tail = logged.tail
+        } else {
+          task = current ?? { ...task, status: "gone" }
+          tail = ""
+        }
+      }
     }
     return {
       ok: sameRun(task, initial) && task.status === "succeeded", task, tail,
@@ -563,6 +582,7 @@ export function createMuxManager(options: MuxManagerOptions = {}) {
 
   function adoptPane(options: AdoptPaneOptions): Promise<ManagedTask> {
     return locked(async () => {
+      validateLogPath(options.logPath)
       const backend = await getBackend()
       const mux = await client()
       const pane = (await mux.listPanes()).find((pane) => pane.paneId === options.paneId)
@@ -583,12 +603,58 @@ export function createMuxManager(options: MuxManagerOptions = {}) {
         current.paneId === pane.paneId && current.managed && current.taskId === meta.id)
       if (!refreshed) throw noLivePane(options.paneId)
       const task = (await taskSnapshot(backend, undefined, [refreshed]))!
+      if (options.logPath !== undefined) task.logPath = resolve(task.cwd, options.logPath)
       await writeReconciled(task)
       return task
     })
   }
 
+  async function captureLogs(id: string, lines?: number) {
+    const task = await observe(id)
+    if (!task || task.status === "gone" || task.forceStopped) throw noLivePane(id)
+    const { tail } = await captureForRun(task, lines)
+    if (tail === undefined) throw noLivePane(id)
+    return tail
+  }
+
+  async function fileLogs(logPath: string, lines: number, paneTail: string, paneError?: string): Promise<TaskLogs> {
+    const pane: TaskLogSource = { kind: "pane", label: PANE_LOG_LABEL, ...(paneError && { error: paneError }) }
+    const file: TaskLogSource = { kind: "file", path: logPath, label: `日志文件 ${logPath}` }
+    let fileTail = ""
+    try {
+      fileTail = await readLogTail(logPath, lines)
+    } catch (error) {
+      file.error = error instanceof Error ? error.message : String(error)
+    }
+    const section = (source: TaskLogSource, text: string) =>
+      `[${source.label}${source.error ? `；不可用，降级：${source.error}` : ""}]\n${text}`
+    return {
+      sources: [pane, file],
+      tail: lines === 0 ? "" : [section(pane, paneTail), section(file, fileTail)].join("\n"),
+    }
+  }
+
+  async function readLogs(id: string, lines = 100): Promise<TaskLogs> {
+    const task = await observe(id)
+    if (!task) throw noLivePane(id)
+    if (!task.logPath) {
+      return {
+        tail: await captureLogs(id, lines),
+        sources: [{ kind: "pane", label: PANE_LOG_LABEL }],
+      }
+    }
+    let paneTail = ""
+    let paneError: string | undefined
+    try {
+      paneTail = await captureLogs(id, lines)
+    } catch (error) {
+      paneError = error instanceof Error ? error.message : String(error)
+    }
+    return fileLogs(task.logPath, lines, paneTail, paneError)
+  }
+
   return {
+    stateDir: state.stateDir,
     getBackend,
     listPanes,
     adoptPane,
@@ -600,13 +666,8 @@ export function createMuxManager(options: MuxManagerOptions = {}) {
     closeSession,
     previewHistory,
     cleanHistory,
-    captureLogs: async (id: string, lines?: number) => {
-      const task = await observe(id)
-      if (!task || task.status === "gone" || task.forceStopped) throw noLivePane(id)
-      const { tail } = await captureForRun(task, lines)
-      if (tail === undefined) throw noLivePane(id)
-      return tail
-    },
+    captureLogs,
+    readLogs,
     sendInput: (id: string, input: string, { enter }: SendInputOptions = {}) => locked(async () => {
       const task = await liveTask(id)
       const mux = await client()

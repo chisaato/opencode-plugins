@@ -20,12 +20,14 @@ function task(overrides: Partial<ManagedTask> = {}): ManagedTask {
 function harness(defaults?: Parameters<typeof createMuxTools>[2]) {
   type Manager = Parameters<typeof createMuxTools>[0]
   const manager = {
+    stateDir: "/local/mux-state",
+    getBackend: vi.fn<Manager["getBackend"]>().mockResolvedValue({ kind: "tmux", socketName: "test" }),
+    readLogs: vi.fn<Manager["readLogs"]>().mockResolvedValue({ tail: "line 1\nline 2", sources: [{ kind: "pane", label: "pane 输出，不含调用方重定向到文件的内容" }] }),
     runBuild: vi.fn<Manager["runBuild"]>(),
     serviceAction: vi.fn<Manager["serviceAction"]>(),
     restartTask: vi.fn<Manager["restartTask"]>(),
     removeTask: vi.fn<Manager["removeTask"]>(),
     closeSession: vi.fn<Manager["closeSession"]>(),
-    captureLogs: vi.fn<Manager["captureLogs"]>().mockResolvedValue("line 1\nline 2"),
     sendInput: vi.fn<Manager["sendInput"]>().mockResolvedValue(undefined),
     listTasks: vi.fn<Manager["listTasks"]>().mockResolvedValue([task()]),
     listPanes: vi.fn<Manager["listPanes"]>().mockResolvedValue([]),
@@ -42,6 +44,27 @@ function harness(defaults?: Parameters<typeof createMuxTools>[2]) {
 }
 
 describe("mux_run_build", () => {
+  it("启动快照保留归属、命令与查询入口，并透传 logPath", async () => {
+    const { manager, call } = harness()
+    manager.runBuild.mockResolvedValue({
+      task: task({ sessionId: "ses_child", source: "ai", runningCommand: "sh", shell: true, status: "succeeded", exitCode: 0 }),
+      ok: true, timedOut: false, tail: "",
+    })
+    const result = await call("mux_run_build", { name: "app", command: "build", wait: false, logPath: "build.log" })
+    expect(manager.runBuild).toHaveBeenCalledWith(expect.objectContaining({ logPath: "build.log" }))
+    expect(result.metadata).toMatchObject({ sessionId: "ses_child", source: "ai", command: "bun run build", runningCommand: "sh" })
+    for (const text of ["启动快照", "不会自动进入宿主后台命令列表", "mux_list", "mux_logs", "attachCommand", "原命令已结束，当前为驻留 shell"]) {
+      expect(result.content[0].text).toContain(text)
+    }
+  })
+
+  it("日志标注 pane 契约和显式文件来源；列表附本地注册表诊断", async () => {
+    const { manager, call } = harness()
+    expect((await call("mux_logs", { id: "build-1" })).content[0].text).toContain("pane 输出，不含调用方重定向到文件的内容")
+    manager.readLogs.mockResolvedValueOnce({ tail: "file tail", sources: [{ kind: "file", label: "日志文件 /log", path: "/log" }] })
+    expect((await call("mux_logs", { id: "build-1" })).metadata).toMatchObject({ logs: "file tail", sources: [{ kind: "file", path: "/log" }] })
+    expect((await call("mux_list")).content[0].text).toContain("stateDir=/local/mux-state backend=tmux socket=test")
+  })
   it.each([
     ["succeeded", 0, true, false],
     ["failed", 42, false, false],
@@ -105,7 +128,7 @@ describe("mux_service", () => {
       name: "app", action: "stop", cwd: project, force: true, timeoutMs: 7, ...origin,
     })
     expect((await act("remove")).metadata).toMatchObject({ status: "removed", tail: "" })
-    expect(manager.captureLogs.mock.calls).toEqual([
+    expect(manager.readLogs.mock.calls).toEqual([
       [running.id, 30], [running.id, 30], [running.id, 3], [running.id, 30],
     ])
   })
@@ -114,10 +137,10 @@ describe("mux_service", () => {
     const { manager, call } = harness({ defaultTimeoutMs: 23, defaultTailLines: 10 })
     const running = task({ role: "service" })
     manager.serviceAction.mockResolvedValue({ ok: false, task: running, timedOut: true })
-    manager.captureLogs.mockRejectedValue(new Error("pane vanished"))
+    manager.readLogs.mockRejectedValue(new Error("pane vanished"))
     const result = await call("mux_service", { name: "app", action: "stop", cwd: "server" })
     expect(manager.serviceAction).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 23, cwd: resolve(project, "server") }))
-    expect(manager.captureLogs).toHaveBeenCalledWith(running.id, 10)
+    expect(manager.readLogs).toHaveBeenCalledWith(running.id, 10)
     expect(result.metadata).toMatchObject({ ok: false, timedOut: true, status: "running", tail: "", tailError: "pane vanished" })
     expect(result.content[0].text).toContain("等待停止超时")
   })
@@ -131,7 +154,7 @@ describe("mux_service", () => {
     const { manager, call } = harness()
     manager.serviceAction.mockResolvedValue({ ok: Boolean(item), task: item })
     const result = await call("mux_service", { name: "app", action: "status", tailLines })
-    expect(manager.captureLogs).not.toHaveBeenCalled()
+    expect(manager.readLogs).not.toHaveBeenCalled()
     expect(result.metadata).toMatchObject({ status, tail: "" })
   })
 })
@@ -149,7 +172,7 @@ describe("任务选择、重启、日志和输入", () => {
     })
     expect(result.content[0].text).toContain("id=service-2")
     expect(manager.restartTask).not.toHaveBeenCalled()
-    expect(manager.captureLogs).not.toHaveBeenCalled()
+    expect(manager.readLogs).not.toHaveBeenCalled()
     expect(manager.sendInput).not.toHaveBeenCalled()
   })
 
@@ -167,7 +190,7 @@ describe("任务选择、重启、日志和输入", () => {
     const result = await call("mux_restart", { name: "app", role: "build", cwd: ".", command: "build --retry", tailLines: 5 }, session)
     expect(manager.listTasks).toHaveBeenCalledWith({ name: "app", role: "build", cwd: project })
     expect(manager.restartTask).toHaveBeenCalledWith(restarted.id, { command: "build --retry", mode: undefined, ...origin })
-    expect(manager.captureLogs).toHaveBeenCalledWith(restarted.id, 5)
+    expect(manager.readLogs).toHaveBeenCalledWith(restarted.id, 5)
     expect(result.metadata).toMatchObject({ restartCount: 1, paneId: "%2", tail: "line 1\nline 2" })
   })
 
@@ -176,11 +199,11 @@ describe("任务选择、重启、日志和输入", () => {
     manager.listTasks.mockResolvedValue([task({ status: "failed", exitCode: 1 })])
     const result = await call("mux_logs", { id: "build-1", name: "ignored", cwd: other, role: "service" })
     expect(manager.listTasks).toHaveBeenCalledWith()
-    expect(manager.captureLogs).toHaveBeenCalledWith("build-1", 100)
+    expect(manager.readLogs).toHaveBeenCalledWith("build-1", 100)
     expect(result.metadata).toMatchObject({ status: "failed", exitCode: 1, attachCommand: cmd, logs: "line 1\nline 2" })
     expect(result.content[0].text).toContain("line 2")
     await call("mux_logs", { id: "build-1", lines: 0 })
-    expect(manager.captureLogs).toHaveBeenLastCalledWith("build-1", 0)
+    expect(manager.readLogs).toHaveBeenLastCalledWith("build-1", 0)
   })
 
   it("按 ID 发送文本，默认回车且保留 enter=false", async () => {

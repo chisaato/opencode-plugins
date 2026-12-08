@@ -1,4 +1,6 @@
 import { createServer, type IncomingMessage, type RequestListener, type ServerResponse } from "node:http"
+import { supportsPosixMuxFeatures } from "@misakacloud/opencode-mux-core"
+import { version } from "../package.json"
 import { isSafeTaskId, MuxCommandError, MuxError, type HistoryCandidate, type ManagedTask, type MuxErrorCode, type MuxManager } from "@misakacloud/opencode-mux-core"
 import type {
   ErrorResponse, HealthResponse, HistoryCleanBody, HistoryCleanResponse, HistoryPreviewBody,
@@ -157,7 +159,11 @@ export function createServiceHandler({ manager, token }: ServiceOptions): Reques
     const { pathname, searchParams } = new URL(target, "http://127.0.0.1")
     const method = request.method
     if (method === "GET" && pathname === "/health") {
-      return { ok: true, backend: await backendOrNull() } satisfies HealthResponse
+      const backend = await backendOrNull()
+      return {
+        ok: true, backend, stateDir: manager.stateDir, cwd: process.cwd(), version,
+        capabilities: { residentShell: backend !== null && supportsPosixMuxFeatures(backend) },
+      } satisfies HealthResponse
     }
     if (method === "GET" && pathname === "/tasks") {
       const filter = {
@@ -175,6 +181,7 @@ export function createServiceHandler({ manager, token }: ServiceOptions): Reques
         name: text(body.name, "name"),
         command: text(body.command, "command"),
         cwd: text(body.cwd, "cwd"),
+        logPath: optionalText(body.logPath, "logPath"),
         wait: optionalBoolean(body.wait, "wait") ?? false,
         timeoutMs: optionalInteger(body.timeoutMs, "timeoutMs"),
         tailLines: optionalInteger(body.tailLines, "tailLines"),
@@ -190,6 +197,7 @@ export function createServiceHandler({ manager, token }: ServiceOptions): Reques
         name: text(body.name, "name"),
         cwd: text(body.cwd, "cwd"),
         command: optionalText(body.command, "command"),
+        logPath: optionalText(body.logPath, "logPath"),
         restartIfRunning: optionalBoolean(body.restartIfRunning, "restartIfRunning"),
         force: optionalBoolean(body.force, "force"),
         timeoutMs: optionalInteger(body.timeoutMs, "timeoutMs"),
@@ -259,11 +267,12 @@ export function createServiceHandler({ manager, token }: ServiceOptions): Reques
         const value = searchParams.get("lines") ?? "120"
         if (!/^\d+$/.test(value)) throw new HttpError(400, "Invalid lines")
         const lines = optionalInteger(Number(value), "lines")
-        const tail = await withPane(() => manager.captureLogs(id, lines))
         const task = (await manager.listTasks()).find((item) => item.id === id)
-        if (!task || task.status === "gone" || task.forceStopped) throw taskNotFound()
+        if (!task) throw taskNotFound()
+        const { tail, sources } = await withPane(() => manager.readLogs(id, lines))
+        if (!task.logPath && (task.status === "gone" || task.forceStopped)) throw taskNotFound()
         const { status, exitCode, attachCommand } = await view(task)
-        return { id, status, exitCode, tail, attachCommand } satisfies LogsResponse
+        return { id, status, exitCode, tail, attachCommand, sources } satisfies LogsResponse
       }
       if (method === "POST" && operation === "input") {
         const body = await readBody(request)

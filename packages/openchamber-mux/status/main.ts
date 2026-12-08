@@ -16,7 +16,7 @@ import { copyTextWithToast, createMuxClient, formatClientError, type FormattedEr
 import { createLogViewport, type LogViewport } from "../src/ui/log-viewer"
 import { createPoller } from "../src/ui/poller"
 import { injectStyle, MUX_SHARED_CSS } from "../src/ui/styles"
-import { isAttachable, roleLabel, sortTasks, statusMeta, summarizeTasks } from "../src/ui/tasks"
+import { canReadLogs, isAttachable, roleLabel, sortTasks, statusMeta, summarizeTasks, taskOwnership, taskCommandText, taskStatusLabel } from "../src/ui/tasks"
 
 const STATUS_CSS = `
 ${MUX_SHARED_CSS}
@@ -557,7 +557,7 @@ if (root) {
       nameEl.title = task.name
 
       rolePill.textContent = roleLabel(task.role)
-      statusPill.textContent = meta.label
+      statusPill.textContent = taskStatusLabel(task)
       statusPill.dataset.tone = meta.tone
 
       if (task.exitCode !== undefined && !isRunning) {
@@ -575,8 +575,8 @@ if (root) {
         restartPill.hidden = true
       }
 
-      cmdEl.textContent = `$ ${task.command}`
-      cmdEl.title = task.command
+      cmdEl.textContent = [taskOwnership(task), taskCommandText(task)].filter(Boolean).join(" · ")
+      cmdEl.title = [task.sessionId && `session ${task.sessionId}`, taskCommandText(task)].filter(Boolean).join("\n")
 
       // 操作按钮按角色与状态精确展示
       const anyBusy =
@@ -620,7 +620,7 @@ if (root) {
         forceNode.hidden = true
       }
 
-      logNode.hidden = !attachable && !isExpanded
+      logNode.hidden = !canReadLogs(task) && !isExpanded
       logBtn.update({
         label: isExpanded ? "收起日志" : "日志",
         variant: isExpanded ? "secondary" : "ghost",
@@ -645,7 +645,7 @@ if (root) {
         const logText = logTextById.get(task.id) ?? ""
         if (logErr) {
           logViewport.setContent("", { emptyText: logErr, isError: true })
-        } else if (!attachable) {
+        } else if (!canReadLogs(task)) {
           logViewport.setContent("", { emptyText: "终端窗格已销毁，点击「重试/启动」可重新拉起" })
         } else {
           logViewport.setContent(logText, {
@@ -884,7 +884,7 @@ if (root) {
         // 若日志抽屉打开，同步拉取最新日志
         if (expandedLogTaskId) {
           const target = tasks.find((t) => t.id === expandedLogTaskId)
-          if (target && isAttachable(target)) {
+          if (target && canReadLogs(target)) {
             try {
               const logs = await client.getLogs(target.id, LOG_LINES)
               if (stale()) return

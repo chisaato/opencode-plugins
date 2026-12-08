@@ -10,6 +10,8 @@ export interface ManagedTask {
   name: string
   cwd: string
   command: string
+  /** 显式日志文件，绑定任务创建时的 cwd。 */
+  logPath?: string
   runningCommand?: string
   /** 调用方的 OpenCode 会话，与复用器会话相互独立。 */
   sessionId?: string
@@ -115,6 +117,7 @@ export interface TaskIdentity {
   cwd: string
   sessionId?: string
   source?: TriggerSource
+  logPath?: string
 }
 
 export interface RunBuildOptions extends TaskIdentity {
@@ -153,6 +156,19 @@ export interface AdoptPaneOptions {
   cwd?: string
   role?: TaskRole
   command?: string
+  logPath?: string
+}
+
+export interface TaskLogSource {
+  kind: "pane" | "file"
+  label: string
+  path?: string
+  error?: string
+}
+
+export interface TaskLogs {
+  tail: string
+  sources: TaskLogSource[]
 }
 
 export interface PaneFilter {

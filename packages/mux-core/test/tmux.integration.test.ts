@@ -11,7 +11,8 @@ const version = spawnSync("tmux", ["-V"], { encoding: "utf8" })
 const absent = (version.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
 
 describe.skipIf(absent)("real tmux on an isolated socket", () => {
-  const socketName = `oc-mux-test-${randomUUID()}`
+  // 给硬盘 TMPDIR 留出 Unix socket 路径预算。
+  const socketName = `oc-mux-test-${randomUUID().slice(0, 16)}`
   const backend: MuxBackend = { kind: "tmux", socketName }
   const run = createCommandRunner()
   let dir: string
@@ -50,6 +51,61 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it("binds explicit logs to creation cwd, preserves failures through file loss and rotation", async () => {
+    const result = await manager.runBuild({
+      name: "redirected", cwd: dir, command: "printf 'external-only\\n' > explicit.log; exit 42",
+      logPath: "explicit.log", sessionId: "ses_log", source: "ai", timeoutMs: 4_000,
+    })
+    expect(result.task).toMatchObject({ logPath: join(dir, "explicit.log"), exitCode: 42, status: "failed", shell: true })
+    expect(result.tail).toContain("external-only")
+    const logs = await manager.readLogs(result.task.id, 2)
+    expect(logs).toMatchObject({ sources: [{ kind: "pane" }, { kind: "file", path: join(dir, "explicit.log") }] })
+    expect(logs.tail).toContain("external-only")
+    await rm(join(dir, "explicit.log"))
+    expect((await manager.readLogs(result.task.id)).sources[1].error).toContain("ENOENT")
+    expect(await manager.listTasks({ name: "redirected" })).toContainEqual(expect.objectContaining({ exitCode: 42, status: "failed" }))
+    await writeFile(join(dir, "explicit.log"), "rotated\n")
+    expect((await manager.readLogs(result.task.id)).tail).toContain("rotated")
+    const reopened = createMuxManager({ backend, runner, stateDir: dir })
+    expect(await reopened.listTasks()).toContainEqual(expect.objectContaining({ id: result.task.id, logPath: join(dir, "explicit.log") }))
+  })
+
+  it("keeps project-wide session visibility and rereads asynchronous/timeout snapshots", async () => {
+    const cwd = join(dir, "visibility")
+    const worktree = join(dir, "other-worktree")
+    await mkdir(cwd)
+    await mkdir(worktree)
+    const first = await manager.runBuild({ cwd, name: "first", command: "sleep 0.3; echo first", wait: false, sessionId: "ses_one", source: "ai" })
+    const second = await manager.runBuild({ cwd, name: "second", command: "sleep 0.3; exit 7", timeoutMs: 0, sessionId: "ses_two", source: "ai" })
+    expect(second.timedOut).toBe(true)
+    await manager.runBuild({ cwd: worktree, name: "separate", command: "true", sessionId: "ses_other" })
+    expect(await manager.listTasks({ cwd })).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: first.task.id, sessionId: "ses_one" }),
+      expect.objectContaining({ id: second.task.id, sessionId: "ses_two" }),
+    ]))
+    expect(await manager.listTasks({ cwd })).toHaveLength(2)
+    expect(await manager.listTasks()).toContainEqual(expect.objectContaining({ cwd: worktree }))
+    await vi.waitFor(async () => {
+      expect(await manager.listTasks({ cwd })).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: first.task.id, status: "succeeded", shell: true }),
+        expect.objectContaining({ id: second.task.id, status: "failed", exitCode: 7, shell: true }),
+      ]))
+    })
+    expect(await manager.captureLogs(first.task.id)).toContain("first")
+  })
+
+  it("does not infer redirected files or detached children, and preserves caller pipefail", async () => {
+    const plain = await manager.runBuild({ cwd: dir, name: "no-log-path", command: "echo hidden-output > hidden.log" })
+    expect(plain.tail).not.toContain("hidden-output")
+    expect(await manager.readLogs(plain.task.id)).toMatchObject({ sources: [{ kind: "pane", label: expect.stringContaining("不含调用方重定向") }] })
+    const tee = await manager.runBuild({
+      cwd: dir, name: "pipefail", command: "bash -o pipefail -c 'exit 42 | tee tee.log'",
+    })
+    expect(tee.task).toMatchObject({ status: "failed", exitCode: 42 })
+    const detached = await manager.runBuild({ cwd: dir, name: "detached", command: "sleep 1 </dev/null >/dev/null 2>&1 &" })
+    expect(detached.task).toMatchObject({ status: "succeeded", exitCode: 0, shell: true })
   })
 
   it("adopts a manual pane and restarts by input without replacing its shell", async () => {
@@ -429,7 +485,7 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
 
 it.skipIf(absent || process.platform === "win32")("loads explicit tmux.conf only when the isolated server starts", async () => {
   const dir = await mkdtemp(join(tmpdir(), "oc-mux-explicit-"))
-  const socketName = `oc-mux-conf-${randomUUID()}`
+  const socketName = `oc-mux-conf-${randomUUID().slice(0, 16)}`
   const config = join(dir, "host config.conf")
   const cwd = join(dir, "workspace")
   const run = createCommandRunner()
@@ -491,7 +547,7 @@ const zshBin = zshProbe.status === 0 ? zshProbe.stdout.trim() : ""
 
 it.skipIf(absent || !zshBin || process.platform === "win32")("isolates zsh history to the tmux session across retained shells and new windows without polluting global .zsh_history", async () => {
   const dir = await mkdtemp(join(tmpdir(), "oc-mux-zsh-hist-"))
-  const socketName = `oc-mux-zsh-${randomUUID()}`
+  const socketName = `oc-mux-zsh-${randomUUID().slice(0, 16)}`
   const config = join(dir, "tmux.conf")
   const cwd = join(dir, "workspace")
   const globalHist = join(dir, ".zsh_history")

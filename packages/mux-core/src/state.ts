@@ -27,6 +27,7 @@ function checkTask(value: unknown, id: string): value is ManagedTask {
     && (task.muxKind === "tmux" || task.muxKind === "psmux")
     && ["running", "succeeded", "failed", "stopped", "gone"].includes(task.status ?? "")
     && typeof task.name === "string" && typeof task.cwd === "string" && typeof task.command === "string"
+    && (task.logPath === undefined || typeof task.logPath === "string")
     && typeof task.muxSession === "string" && /^%\d+$/.test(task.paneId ?? "")
     && Number.isSafeInteger(task.restartCount) && typeof task.createdAt === "string" && typeof task.updatedAt === "string"
 }

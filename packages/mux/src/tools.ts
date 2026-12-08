@@ -1,7 +1,9 @@
 import { resolve } from "node:path"
+import { PANE_LOG_LABEL } from "@misakacloud/opencode-mux-core"
+import { version } from "../package.json"
 import type {
   AdoptPaneOptions, HistoryCandidate, HistoryOptions, ManagedTask, MuxManager, RunBuildOptions,
-  ServiceActionOptions, ServiceActionResult, TaskFilter, TaskRole, TaskStatus,
+  ServiceActionOptions, ServiceActionResult, TaskFilter, TaskRole, TaskStatus, TaskLogSource,
 } from "@misakacloud/opencode-mux-core"
 
 export const MAX_MUX_INTEGER = 2_147_483_647
@@ -15,8 +17,9 @@ export interface MuxToolDefaults {
 }
 
 type ToolManager = Pick<MuxManager,
-  "runBuild" | "serviceAction" | "restartTask" | "removeTask" | "closeSession" | "captureLogs" | "sendInput"
-  | "listTasks" | "listPanes" | "adoptPane" | "pruneGone" | "attachCommand" | "previewHistory" | "cleanHistory">
+  "runBuild" | "serviceAction" | "restartTask" | "removeTask" | "closeSession" | "sendInput"
+  | "listTasks" | "listPanes" | "adoptPane" | "pruneGone" | "attachCommand" | "previewHistory" | "cleanHistory"
+  | "stateDir" | "getBackend" | "readLogs">
 type ToolContext = { sessionID?: string }
 type Selector = { id?: string; name?: string; role?: TaskRole; cwd?: string }
 type BuildInput = Omit<RunBuildOptions, "cwd" | "source" | "sessionId"> & { cwd?: string }
@@ -32,7 +35,9 @@ const integer = (description: string) => ({ type: "integer", minimum: 0, maximum
 const choices = (values: string[], description: string) => ({ type: "string", enum: values, description })
 const name = str("任务名称。")
 const cwd = str("工作目录；相对路径以当前项目目录为基准。")
-const command = str("在独立终端 pane 中执行的命令。")
+const command = str("在独立终端 pane 中执行的命令。受管命令应保持前台运行；mux 本身已后台化，无需 &/nohup。另存日志可用 tee，但须注意 pipefail，避免 tee 退出码冒充构建成功。")
+const logPath = str("显式日志文件路径；相对路径绑定创建时 cwd。有界尾读普通文件，不猜测重定向路径。")
+const paneSource: TaskLogSource = { kind: "pane", label: PANE_LOG_LABEL }
 const role = choices(ROLES, "任务类型。")
 const timeoutMs = integer("等待时限（毫秒）；超时不会自动终止任务。")
 const tailLines = integer("返回最近的日志行数；0 不抓取日志。")
@@ -61,15 +66,17 @@ function tool<T>(
 }
 
 function taskSummary(task: ManagedTask) {
-  const { id, name, role, cwd, status, exitCode, restartCount, muxSession, paneId, shell } = task
-  return { id, name, role, cwd, status, exitCode: exitCode ?? null, restartCount, muxSession, paneId, ...(shell && { shell }) }
+  const { id, name, role, cwd, status, exitCode, restartCount, muxSession, paneId, shell, sessionId, source, command, runningCommand, logPath } = task
+  return { id, name, role, cwd, status, sessionId, source, command, runningCommand, logPath, exitCode: exitCode ?? null, restartCount, muxSession, paneId, ...(shell && { shell }) }
 }
 
 type AttachedTask = ReturnType<typeof taskSummary> & { attachCommand: string }
 
 function taskText(task: AttachedTask) {
   const exit = task.exitCode === null ? "" : ` exitCode=${task.exitCode}`
-  return `[${task.status}] ${task.role} ${task.name} id=${task.id}${exit}${task.shell ? " shell=驻留" : ""} restartCount=${task.restartCount}`
+  return `[${task.status}] ${task.role} ${task.name} id=${task.id}${exit}${task.shell ? " 原命令已结束，当前为驻留 shell" : ""} restartCount=${task.restartCount}`
+    + `\n  sessionId=${task.sessionId ?? "未知"} source=${task.source ?? "未知"} command=${task.command}`
+    + (task.runningCommand ? `\n  runningCommand=${task.runningCommand}` : "")
     + `\n  cwd=${task.cwd} muxSession=${task.muxSession} paneId=${task.paneId}\n  attach: ${task.attachCommand}`
 }
 
@@ -122,7 +129,7 @@ export function createMuxTools(manager: ToolManager, projectDirectory: string, d
     // 可选尾部日志不应让已完成的操作失败，例如读日志前 pane 被人工关闭。
     if (!removed && task.status !== "gone" && !task.forceStopped && lines !== 0) {
       try {
-        tail = await manager.captureLogs(task.id, lines)
+        tail = (await manager.readLogs(task.id, lines)).tail
       } catch (error) {
         tailError = error instanceof Error ? error.message : String(error)
       }
@@ -133,8 +140,9 @@ export function createMuxTools(manager: ToolManager, projectDirectory: string, d
       `${label}：${status}（ok=${ok}）`,
       taskText(info),
       timedOut && "等待停止超时；pane 仍可附加，也可以重试停止。",
+      timedOut && `这是等待快照，不会自动进入宿主后台命令列表。任务 ID=${info.id}；后续查询 mux_list ${JSON.stringify({ cwd: info.cwd })}、mux_logs ${JSON.stringify({ id: info.id })}；attachCommand=${info.attachCommand}。`,
       tailError && `未能获取尾部日志：${tailError}`,
-      tail && `日志尾部：\n${tail}`,
+      tail && `日志尾部（${task.logPath ? `pane 输出 + 日志文件 ${task.logPath}` : paneSource.label}）：\n${tail}`,
     ].filter(Boolean).join("\n"), {
       ...info, ok, status, timedOut, tail, ...(tailError ? { tailError } : {}),
     })
@@ -142,7 +150,7 @@ export function createMuxTools(manager: ToolManager, projectDirectory: string, d
 
   return [
     tool<BuildInput>("mux_run_build", "运行构建或测试；返回退出状态与日志，保留 pane 供人工查看或重试。",
-      schema({ name, command, cwd, wait: bool("是否等待命令退出；默认 true。"), timeoutMs, tailLines }, ["name", "command"]),
+      schema({ name, command, cwd, logPath, wait: bool("是否等待命令退出；默认 true。"), timeoutMs, tailLines }, ["name", "command"]),
       async ({ cwd, timeoutMs, tailLines, ...input }, context) => {
         const result = await manager.runBuild({
           ...input, cwd: workingDirectory(cwd), ...origin(context),
@@ -154,12 +162,13 @@ export function createMuxTools(manager: ToolManager, projectDirectory: string, d
           taskText(info),
           `exitCode=${info.exitCode ?? "未取得"} timedOut=${result.timedOut}`,
           result.timedOut && "等待构建超时；pane 不会被终止，可人工附加查看或重试。",
-          result.tail && `日志尾部：\n${result.tail}`,
+          (input.wait === false || result.timedOut) && `这是${input.wait === false ? "启动" : "等待"}快照，不会自动进入宿主后台命令列表。任务 ID=${info.id}；后续查询 mux_list ${JSON.stringify({ cwd: info.cwd })}、mux_logs ${JSON.stringify({ id: info.id })}；attachCommand=${info.attachCommand}。工具须由宿主授权。`,
+          result.tail && `日志尾部（${info.logPath ? `pane 输出 + 日志文件 ${info.logPath}` : paneSource.label}）：\n${result.tail}`,
         ].filter(Boolean).join("\n"), { ...info, ok: result.ok, timedOut: result.timedOut, tail: result.tail })
       }),
     tool<ServiceInput>("mux_service", "启动、重启、停止、查询或移除项目后台服务。",
       schema({
-        action: choices(ACTIONS, "服务操作；remove 会移除 pane 和任务记录。"), name, command, cwd,
+        action: choices(ACTIONS, "服务操作；remove 会移除 pane 和任务记录。"), name, command, cwd, logPath,
         restartIfRunning: bool("start 时若已运行，是否重启；默认 false。"),
         force: bool("stop 等待超时后是否强制关闭 pane；默认 false。"), timeoutMs, tailLines,
       }, ["action", "name"]),
@@ -183,9 +192,10 @@ export function createMuxTools(manager: ToolManager, projectDirectory: string, d
       async ({ lines = 100, ...selector }) => {
         const found = await resolveTask(selector)
         if (found.error) return found.error
-        const logs = await manager.captureLogs(found.task.id, lines)
+        const result = await manager.readLogs(found.task.id, lines)
+        const logs = result.tail
         const info = await attach(found.task)
-        return report(`${taskText(info)}\n日志：\n${logs}`, { ...info, ok: true, logs })
+        return report(`${taskText(info)}\n日志来源：${result.sources.map((s) => s.label + (s.error ? `（降级：${s.error}）` : "")).join("；")}\n日志：\n${logs}`, { ...info, ok: true, logs, sources: result.sources })
       }),
     tool<Selector & { input: string; enter?: boolean }>("mux_input", "向仍活着的终端 pane 发送字面文本，包括任务退出后驻留的 shell。设 enter: false 可由 AI 输入，人在终端确认后手动按回车。",
       schema({ ...selector, input: str("发送的文本。可为空，仅发送回车。"), enter: bool("是否发送回车；默认 true。") }, ["input"]),
@@ -220,10 +230,13 @@ export function createMuxTools(manager: ToolManager, projectDirectory: string, d
         }
         const pruned = pruneGone ? await manager.pruneGone(filter) : []
         const tasks = await Promise.all((await manager.listTasks({ ...filter, status })).map(attach))
+        const backend = await manager.getBackend()
+        const diagnostics = { stateDir: manager.stateDir, backend, cwd: workingDirectory(), version }
         return report([
           `任务范围：${filter.cwd ?? "所有项目"}；共 ${tasks.length} 个任务${pruneGone ? `，清理 ${pruned.length} 条记录` : ""}。`,
+          `本地诊断：stateDir=${manager.stateDir} backend=${backend.kind} socket=${backend.socketName ?? "default"} 项目 cwd=${workingDirectory()} version=${diagnostics.version}；插件与扩展须共享 stateDir/socket；工具可用性取决于宿主授权。`,
           ...tasks.map(taskText),
-        ].join("\n"), { ok: true, cwd: filter.cwd ?? null, total: tasks.length, tasks, pruned: pruned.map(taskSummary) })
+        ].join("\n"), { ok: true, cwd: filter.cwd ?? null, total: tasks.length, tasks, pruned: pruned.map(taskSummary), diagnostics })
       }),
     tool<PanesInput>("mux_panes", "列出复用器中实际存在的窗格，含手动创建、未纳入 mux 管理的窗格，并显示每个窗格正在运行的命令。",
       schema({ cwd, all: bool("未指定 cwd 时，是否查看所有窗格；默认仅当前项目。") }),
@@ -235,7 +248,7 @@ export function createMuxTools(manager: ToolManager, projectDirectory: string, d
         ].join("\n"), { ok: true, panes })
       }),
     tool<AdoptInput>("mux_adopt", "把一个手动创建的窗格收编为受管任务，让 mux_logs / mux_input / mux_restart 能操作它。用 mux_panes 获取 paneId。",
-      schema({ paneId: str("要收编的窗格 ID，如 %12；须来自 mux_panes。"), name, cwd, role, command }, ["paneId"]),
+      schema({ paneId: str("要收编的窗格 ID，如 %12；须来自 mux_panes。"), name, cwd, role, command, logPath }, ["paneId"]),
       async ({ cwd, ...input }) => {
         const task = await manager.adoptPane({ ...input, cwd: cwd === undefined ? undefined : workingDirectory(cwd) })
         const info = await attach(task)
