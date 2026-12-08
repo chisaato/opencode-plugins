@@ -139,8 +139,13 @@ function noServer(result: CommandResult): boolean {
 }
 
 export class MuxCommandError extends Error {
-  constructor(readonly subcommand: string, readonly result: CommandResult) {
+  readonly subcommand: string
+  readonly result: CommandResult
+
+  constructor(subcommand: string, result: CommandResult) {
     super(`${subcommand} failed (${result.exitCode ?? result.signal ?? "no exit code"}): ${result.stderr.trim()}`)
+    this.subcommand = subcommand
+    this.result = result
     this.name = "MuxCommandError"
   }
 

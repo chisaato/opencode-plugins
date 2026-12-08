@@ -6,8 +6,11 @@ export type MuxErrorCode =
   | "STATE_BUSY"
 
 export class MuxError extends Error {
-  constructor(readonly code: MuxErrorCode, message: string, options?: ErrorOptions) {
+  readonly code: MuxErrorCode
+
+  constructor(code: MuxErrorCode, message: string, options?: ErrorOptions) {
     super(message, options)
+    this.code = code
     this.name = "MuxError"
   }
 }
