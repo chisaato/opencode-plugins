@@ -1,0 +1,91 @@
+import type {
+  InitializeResponse,
+  SessionConfigOption,
+  SessionConfigSelectOption,
+} from "@agentclientprotocol/sdk";
+import {
+  STANDALONE_EXECUTOR_ERROR_RE,
+  TRAILING_EXECUTOR_ERROR_RE,
+} from "../constants.ts";
+
+export interface DiscoveredAgyModel {
+  id: string;
+  name: string;
+  description?: string;
+  thinkingOptions: string[];
+}
+
+export interface AgyTurnUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+  thoughtTokens?: number;
+}
+
+export interface AgyPromptCallbacks {
+  onTextChunk?: (text: string) => void;
+  onThoughtChunk?: (text: string) => void;
+  onToolCall?: (id: string, title: string, status?: string) => void;
+}
+
+export function extractExecutorError(text: string): string | undefined {
+  if (!text) return undefined;
+  const match =
+    TRAILING_EXECUTOR_ERROR_RE.exec(text) ?? STANDALONE_EXECUTOR_ERROR_RE.exec(text);
+  return match?.[1];
+}
+
+export function flattenSelectOptions(
+  option: SessionConfigOption | undefined,
+): SessionConfigSelectOption[] {
+  if (!option || option.type !== "select") return [];
+  const result: SessionConfigSelectOption[] = [];
+  for (const item of option.options) {
+    if ("options" in item) {
+      result.push(...item.options);
+    } else {
+      result.push(item);
+    }
+  }
+  return result;
+}
+
+export function findConfigOption(
+  options: readonly SessionConfigOption[] | null | undefined,
+  category: string,
+): SessionConfigOption | undefined {
+  if (!options) return undefined;
+  return options.find((opt) => opt.category === category || opt.id === category);
+}
+
+export function readSelectCurrentValue(
+  options: readonly SessionConfigOption[] | null | undefined,
+  category: string,
+): string | null {
+  const opt = findConfigOption(options, category);
+  return opt?.type === "select" ? opt.currentValue : null;
+}
+
+export function supportsAppendSystemPrompt(init: InitializeResponse | undefined): boolean {
+  const meta = init?.agentCapabilities?._meta as
+    | { antigravity?: { systemPrompt?: { append?: unknown } } }
+    | undefined;
+  return meta?.antigravity?.systemPrompt?.append === true;
+}
+
+export function normalizeThoughtLevel(
+  thoughtLevel: string | undefined,
+  configOptions?: readonly SessionConfigOption[] | null,
+): string | undefined {
+  if (!thoughtLevel || thoughtLevel === "default") return undefined;
+  const thoughtOpt = findConfigOption(configOptions, "thought_level");
+  if (thoughtOpt) {
+    const validValues = flattenSelectOptions(thoughtOpt).map((o) => o.value);
+    if (validValues.length === 0 || !validValues.includes(thoughtLevel)) {
+      return undefined;
+    }
+  }
+  return thoughtLevel;
+}

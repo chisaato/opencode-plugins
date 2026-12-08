@@ -14,6 +14,7 @@ Bun workspace monorepo，包含独立安装、配置和发布的 OpenCode 插件
 - [@misakacloud/opencode-mux](packages/mux/README.md)：在独立的 `tmux` / `psmux` pane 中运行构建、测试与后台服务，使人与 AI 可查看和接管同一个终端会话。安装见 [安装](packages/mux/README.md#安装)。
 - [@misakacloud/openchamber-mux](packages/openchamber-mux/README.md)：配套 OpenChamber 扩展（工作区面板、Work Status 侧栏、主机本地服务与内嵌 OpenCode 插件）。安装见 [安装](packages/openchamber-mux/README.md#安装)。
 - [@misakacloud/opencode-mux-core](packages/mux-core/README.md)：供 OpenCode 插件与 OpenChamber 扩展共用的 `tmux` / `psmux` 任务管理核心库。
+- [@misakacloud/opencode-agy-acp](packages/opencode-agy-acp/README.md)：通过本机 `agy acp` 将 Antigravity 作为 Provider 接入 OpenCode（暂不发布到 npm，请从源码运行，见 [README](packages/opencode-agy-acp/README.md#从源码安装与配置)）。
 
 ## 开发
 
