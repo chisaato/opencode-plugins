@@ -7,9 +7,13 @@ import { HostRequestError, type HostClient, type HostRequestErrorCode } from "@o
 import type { Tone } from "@openchamber/sdk/ui";
 import type {
   AccountsSnapshotResponse,
+  ClearStepsResponse,
   CreateAccountBody,
+  DeleteSessionStepsResponse,
   ErrorResponse,
   RemoveAccountResponse,
+  SessionStepsResponse,
+  StepsListResponse,
   UpdateAccountBody,
   UpdateConfigBody,
 } from "../types";
@@ -106,6 +110,10 @@ export interface AgyAccountClient {
   setActive: (id: string) => Promise<AccountsSnapshotResponse & { account: AgyAccountView }>;
   getConfig: () => Promise<AgyAccountConfigView>;
   updateConfig: (body: UpdateConfigBody) => Promise<AccountsSnapshotResponse>;
+  listSteps: () => Promise<StepsListResponse>;
+  getSessionSteps: (sessionId: string) => Promise<SessionStepsResponse>;
+  deleteSessionSteps: (sessionId: string) => Promise<DeleteSessionStepsResponse>;
+  clearSteps: () => Promise<ClearStepsResponse>;
 }
 
 export function createAgyAccountClient(host: HostClient): AgyAccountClient {
@@ -140,6 +148,12 @@ export function createAgyAccountClient(host: HostClient): AgyAccountClient {
     setActive: (id) => requestJson("POST", "/api/accounts/active", { id }),
     getConfig: () => requestJson("GET", "/api/config"),
     updateConfig: (body) => requestJson("PATCH", "/api/config", body),
+    listSteps: () => requestJson("GET", "/api/steps"),
+    getSessionSteps: (sessionId) =>
+      requestJson("GET", `/api/steps/${encodeURIComponent(sessionId)}`),
+    deleteSessionSteps: (sessionId) =>
+      requestJson("DELETE", `/api/steps/${encodeURIComponent(sessionId)}`),
+    clearSteps: () => requestJson("DELETE", "/api/steps"),
   };
 }
 

@@ -1,11 +1,13 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type RequestListener, type ServerResponse } from "node:http";
 import type { AgyAccountStore } from "@misakacloud/opencode-agy-acp/accounts";
+import { AgyStepsStore } from "@misakacloud/opencode-agy-acp/steps";
 
 const MAX_BODY_BYTES = 64 * 1024;
 
 export interface ServiceOptions {
   store: AgyAccountStore;
+  stepsStore?: AgyStepsStore;
   token: string;
 }
 
@@ -112,6 +114,16 @@ function mapStoreError(err: unknown): HttpError {
 
 export function createServiceHandler(options: ServiceOptions): RequestListener {
   const { store, token } = options;
+  const stepsStore =
+    options.stepsStore ??
+    new AgyStepsStore({
+      resolveStateDir: () => store.stateDir,
+    });
+  try {
+    stepsStore.prune();
+  } catch {
+    // ignore startup steps GC errors
+  }
 
   return async (request, response) => {
     try {
@@ -196,6 +208,50 @@ export function createServiceHandler(options: ServiceOptions): RequestListener {
         if (request.method === "DELETE") {
           const removed = store.removeAccount(id);
           respond(response, 200, { ...removed, ...snapshot(store) });
+          return;
+        }
+      }
+
+      if (request.method === "GET" && url.pathname === "/api/steps") {
+        respond(response, 200, {
+          sessions: stepsStore.listSessions(),
+          stateFilePath: stepsStore.stateFilePath,
+        });
+        return;
+      }
+
+      if (request.method === "DELETE" && url.pathname === "/api/steps") {
+        stepsStore.clearAll();
+        respond(response, 200, {
+          cleared: true,
+          sessions: [],
+          stateFilePath: stepsStore.stateFilePath,
+        });
+        return;
+      }
+
+      const stepMatch = /^\/api\/steps\/([^/]+)$/.exec(url.pathname);
+      if (stepMatch) {
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(stepMatch[1]!);
+        } catch {
+          throw new HttpError(400, "Invalid sessionId");
+        }
+        if (request.method === "GET") {
+          respond(response, 200, {
+            session: stepsStore.getSession(sessionId),
+            stateFilePath: stepsStore.stateFilePath,
+          });
+          return;
+        }
+        if (request.method === "DELETE") {
+          const deleted = stepsStore.deleteSession(sessionId);
+          respond(response, 200, {
+            deleted,
+            sessions: stepsStore.listSessions(),
+            stateFilePath: stepsStore.stateFilePath,
+          });
           return;
         }
       }

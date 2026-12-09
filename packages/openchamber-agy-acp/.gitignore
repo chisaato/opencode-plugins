@@ -1,4 +1,5 @@
 panel/main.js
+page/main.js
 status/main.js
 service/main.js
 *.zip

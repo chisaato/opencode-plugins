@@ -7,6 +7,8 @@
   "files": [
     "panel/index.html",
     "panel/main.js",
+    "page/index.html",
+    "page/main.js",
     "status/index.html",
     "status/main.js",
     "service/main.js",
@@ -14,6 +16,7 @@
   ],
   "scripts": {
     "build": "bun scripts/build.ts",
+    "package": "bun scripts/package-extension.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check:guest": "bunx openchamber-guest-check ."
@@ -41,16 +44,30 @@
       "openchamber": ">=1.22.0"
     },
     "id": "opencode-agy-acp",
-    "name": "Antigravity Accounts",
+    "name": "Antigravity (AGY)",
     "icon": "user",
     "contributes": {
       "panel": {
         "entry": "panel/index.html"
       },
+      "page": {
+        "entry": "page/index.html",
+        "title": "AGY 账号"
+      },
+      "tools": [
+        {
+          "match": "update_steps",
+          "name": "AGY Steps",
+          "icon": "list-check-2",
+          "title": "AGY Steps",
+          "subtitle": "{input.summary}",
+          "output": "markdown"
+        }
+      ],
       "statusSection": {
         "entry": "status/index.html",
-        "title": "Antigravity Account",
-        "height": 164,
+        "title": "Antigravity (AGY)",
+        "height": 180,
         "defaultExpanded": true,
         "requiresProject": false
       },

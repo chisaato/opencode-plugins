@@ -3,6 +3,7 @@ import type {
   AgyAccountConfigView,
   AgyAccountView,
 } from "@misakacloud/opencode-agy-acp/accounts";
+import type { AgySessionStepsRecord } from "@misakacloud/opencode-agy-acp/steps";
 
 export interface AccountsSnapshotResponse {
   activeAccountId: string;
@@ -30,6 +31,28 @@ export type UpdateConfigBody = AgyAccountConfigFile;
 export interface RemoveAccountResponse {
   removedId: string;
   activeAccountId: string;
+}
+
+export interface StepsListResponse {
+  sessions: AgySessionStepsRecord[];
+  stateFilePath: string;
+}
+
+export interface SessionStepsResponse {
+  session: AgySessionStepsRecord | null;
+  stateFilePath: string;
+}
+
+export interface DeleteSessionStepsResponse {
+  deleted: boolean;
+  sessions: AgySessionStepsRecord[];
+  stateFilePath: string;
+}
+
+export interface ClearStepsResponse {
+  cleared: boolean;
+  sessions: AgySessionStepsRecord[];
+  stateFilePath: string;
 }
 
 export interface ErrorResponse {

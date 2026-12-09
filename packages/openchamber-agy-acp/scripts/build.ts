@@ -19,6 +19,7 @@ const entries: Entry[] = [
 if (!flags.includes("--service-only")) {
   entries.push(
     { source: "panel/main.ts", output: "panel/main.js", target: "browser" },
+    { source: "page/main.ts", output: "page/main.js", target: "browser" },
     { source: "status/main.ts", output: "status/main.js", target: "browser" },
   );
 }
