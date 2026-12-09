@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process"
+import { readdirSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import ts from "typescript"
 import { expect, it } from "vitest"
@@ -28,4 +30,24 @@ console.log(JSON.stringify(registered.map(({ name }) => name)));`], {
   expect(JSON.parse(toolNames)).toEqual([
     "mux_run_build", "mux_service", "mux_restart", "mux_logs", "mux_input", "mux_remove", "mux_list", "mux_panes", "mux_adopt", "mux_clean_history",
   ])
+})
+
+it("所有静态 JSON 导入使用 Node.js ESM 默认导入与 with { type: 'json' }", () => {
+  const cwd = fileURLToPath(new URL("..", import.meta.url))
+  const srcDir = join(cwd, "src")
+  const jsonImportRe = /^\s*import\s+(.+?)\s+from\s+["']([^"']+\.json)["'](.*)$/gm
+  for (const file of readdirSync(srcDir)) {
+    if (!file.endsWith(".ts")) continue
+    const content = readFileSync(join(srcDir, file), "utf8")
+    for (const match of content.matchAll(jsonImportRe)) {
+      const [, spec, , trailing] = match
+      expect(spec, `${file}: 禁止对 JSON 使用命名或命名空间导入`).toMatch(/^[A-Za-z_$][A-Za-z0-9_$]*$/)
+      expect(trailing, `${file}: JSON 导入必须带 with { type: "json" }`).toMatch(/\bwith\s*\{\s*type\s*:\s*["']json["']\s*\}/)
+    }
+  }
+
+  const version = execFileSync(process.execPath, ["--input-type=module", "--eval", `
+import pkg from "./package.json" with { type: "json" };
+console.log(pkg.version);`], { cwd, encoding: "utf8" }).trim()
+  expect(version).toMatch(/^\d+\.\d+\.\d+/)
 })

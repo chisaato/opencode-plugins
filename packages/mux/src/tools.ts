@@ -1,12 +1,24 @@
+import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { PANE_LOG_LABEL } from "@misakacloud/opencode-mux-core"
-import { version } from "../package.json"
 import type {
   AdoptPaneOptions, HistoryCandidate, HistoryOptions, ManagedTask, MuxManager, RunBuildOptions,
   ServiceActionOptions, ServiceActionResult, TaskFilter, TaskRole, TaskStatus, TaskLogSource,
 } from "@misakacloud/opencode-mux-core"
 
 export const MAX_MUX_INTEGER = 2_147_483_647
+
+function readPackageVersion(): string {
+  try {
+    const raw = readFileSync(new URL("../package.json", import.meta.url), "utf8")
+    const parsed = JSON.parse(raw) as { version?: unknown }
+    return typeof parsed.version === "string" && parsed.version.trim() !== "" ? parsed.version : "unknown"
+  } catch {
+    return "unknown"
+  }
+}
+
+const version = readPackageVersion()
 const ROLES = ["build", "service"]
 const STATUSES = ["running", "succeeded", "failed", "stopped", "gone"]
 const ACTIONS = ["start", "restart", "stop", "status", "remove"]
