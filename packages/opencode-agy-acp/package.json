@@ -21,7 +21,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "bun scripts/build.ts",
+    "build": "tsc --noEmit",
     "test": "bunx vitest run"
   },
   "keywords": [
@@ -34,7 +34,7 @@
   "license": "MIT",
   "dependencies": {
     "@agentclientprotocol/sdk": "^1.4.0",
-    "@opencode/plugin": "2.0.16"
+    "@opencode/plugin": "^2.3.2"
   },
   "devDependencies": {
     "@types/bun": "latest",

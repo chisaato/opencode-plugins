@@ -8,10 +8,13 @@ import {
   buildLoginCommand,
   buildToolHomeEnv,
   DEFAULT_ACCOUNT_ID,
+  fetchAccountQuota,
   formatAuthRequiredError,
   getTokenFilePath,
   inspectAccountStatus,
   isAuthRequiredError,
+  maybeRefreshActiveAccountQuota,
+  parseAgyUsageOutput,
   resolveOpenCodeConfigDir,
   resolveStorageDir,
 } from "../src/accounts/index.ts";
@@ -246,5 +249,163 @@ describe("AgyAccountStore", () => {
     const absUpdated = store.updateConfig({ storageDir: absStorage });
     expect(absUpdated.resolvedStorageDir).toBe(absStorage);
     expect(store.stateFilePath).toBe(path.join(absStorage, "accounts.json"));
+  });
+
+  it("imports existing token JSON or file path into isolated accounts and rejects default account", () => {
+    const stateDir = makeTempDir("agy-import-");
+    const realHome = makeTempDir("agy-import-home-");
+    const store = new AgyAccountStore({
+      stateDir,
+      baseEnv: { HOME: realHome },
+      platform: "linux",
+    });
+
+    const createdFromToken = store.createAccount({
+      label: "TokenCreated",
+      tokenImport: {
+        tokenJson: JSON.stringify({
+          id_token_email: "imported@example.com",
+          token: {
+            access_token: "ya29.imported",
+            refresh_token: "1//imported",
+            expiry: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        }),
+      },
+    });
+    expect(createdFromToken.status).toBe("signed_in");
+    expect(createdFromToken.email).toBe("imported@example.com");
+
+    const sourceFile = path.join(realHome, "external-token.json");
+    writeFileSync(
+      sourceFile,
+      JSON.stringify({
+        email: "flat@example.com",
+        access_token: "ya29.flat",
+        refresh_token: "1//flat",
+      }),
+    );
+
+    const blank = store.createAccount({ label: "Blank" });
+    expect(blank.status).toBe("unauthenticated");
+
+    const imported = store.importAccountToken(blank.id, {
+      sourcePath: "~/external-token.json",
+    });
+    expect(imported.status).toBe("signed_in");
+    expect(imported.email).toBe("flat@example.com");
+
+    expect(() =>
+      store.importAccountToken(DEFAULT_ACCOUNT_ID, {
+        tokenJson: JSON.stringify({ token: { access_token: "x" } }),
+      }),
+    ).toThrow(/默认/);
+  });
+
+  it("parses, caches, preserves on failure, and throttles active-session quota sync", async () => {
+    const stateDir = makeTempDir("agy-quota-");
+    const realHome = makeTempDir("agy-quota-home-");
+    const store = new AgyAccountStore({
+      stateDir,
+      baseEnv: { HOME: realHome },
+      platform: "linux",
+    });
+
+    const acct = store.createAccount({
+      label: "QuotaAcct",
+      tokenImport: {
+        tokenJson: JSON.stringify({
+          id_token_email: "quota@example.com",
+          token: { access_token: "ya29.q", refresh_token: "1//q" },
+        }),
+      },
+    });
+
+    const sampleStdout = JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-5h",
+                  name: "Five Hour Limit Remaining",
+                  window: "5h",
+                  remaining_fraction: 0.92,
+                  reset_time: "2026-12-10T10:00:00Z",
+                },
+                {
+                  id: "gemini-weekly",
+                  name: "Weekly Limit Remaining",
+                  window: "weekly",
+                  remaining_fraction: 0.74,
+                  reset_time: "2026-12-14T16:49:00Z",
+                },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                {
+                  id: "3p-5h",
+                  name: "Five Hour Limit Remaining",
+                  window: "5h",
+                  remaining_fraction: 1,
+                  reset_time: "1970-01-01T00:00:00Z",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const directParsed = parseAgyUsageOutput(sampleStdout, acct.id, "manual", 1_000);
+    expect(directParsed.groups).toHaveLength(2);
+    expect(directParsed.groups[1]!.buckets[0]!.resetTime).toBeUndefined();
+
+    store.recordQuotaTier(acct.id, "Google AI Ultra");
+
+    let runCount = 0;
+    const fetched = await fetchAccountQuota(store, acct.id, {
+      nowMs: 10_000,
+      execCommand: async () => {
+        runCount += 1;
+        return { stdout: sampleStdout, stderr: "" };
+      },
+    });
+    expect(runCount).toBe(1);
+    expect(fetched.tier).toBe("Google AI Ultra");
+    expect(fetched.groups[0]!.buckets[0]!.remainingFraction).toBe(0.92);
+
+    // Within cooldown: should NOT spawn runner again
+    const throttled = await maybeRefreshActiveAccountQuota(store, acct.id, {
+      nowMs: 20_000,
+      cooldownMs: 60_000,
+      execCommand: async () => {
+        runCount += 1;
+        return { stdout: sampleStdout, stderr: "" };
+      },
+    });
+    expect(runCount).toBe(1);
+    expect(throttled?.fetchedAt).toBe(10_000);
+
+    // On failure: preserves previous valid groups while recording lastError
+    await expect(
+      fetchAccountQuota(store, acct.id, {
+        nowMs: 30_000,
+        execCommand: async () => {
+          throw new Error("network timeout");
+        },
+      }),
+    ).rejects.toThrow("network timeout");
+
+    const listed = store.listAccounts().find((item) => item.id === acct.id);
+    expect(listed?.quota?.groups).toHaveLength(2);
+    expect(listed?.quota?.lastError).toBe("network timeout");
+    expect(listed?.quota?.lastErrorAt).toBe(30_000);
   });
 });

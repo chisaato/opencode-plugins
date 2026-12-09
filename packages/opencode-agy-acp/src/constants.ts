@@ -1,6 +1,5 @@
 export const PROVIDER_ID = "antigravity";
 export const PROVIDER_NAME = "Antigravity (ACP)";
-export const OPENAI_COMPATIBLE_PACKAGE = "@opencode/ai/providers/openai-compatible";
 export const AGY_AISDK_PACKAGE_NAME = "@misakacloud/opencode-agy-acp";
 export const AGY_AISDK_PACKAGE = `aisdk:${AGY_AISDK_PACKAGE_NAME}`;
 

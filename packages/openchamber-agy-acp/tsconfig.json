@@ -5,6 +5,6 @@
     "types": ["node", "bun"],
     "allowImportingTsExtensions": true
   },
-  "include": ["service/**/*", "panel/**/*.ts", "status/**/*.ts", "src/**/*", "scripts/**/*", "test/**/*"],
-  "exclude": ["node_modules", "panel/main.js", "status/main.js", "service/main.js"]
+  "include": ["service/**/*", "panel/**/*.ts", "page/**/*.ts", "status/**/*.ts", "src/**/*", "scripts/**/*", "test/**/*"],
+  "exclude": ["node_modules", "panel/main.js", "page/main.js", "status/main.js", "service/main.js"]
 }

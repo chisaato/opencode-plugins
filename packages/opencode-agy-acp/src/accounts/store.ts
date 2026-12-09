@@ -9,28 +9,40 @@ import {
 import {
   buildAgyAccountEnv,
   buildLoginCommand,
+  expandRealHomeTemplate,
   resolveRealHome,
 } from "./env.ts";
 import { inspectAccountStatus } from "./inspect.ts";
+import { resolveImportedAgyTokenPayload, writeAccountTokenFile } from "./token-import.ts";
 import {
   ACCOUNTS_STATE_VERSION,
   DEFAULT_ACCOUNT_ID,
   DEFAULT_ACCOUNT_LABEL,
   type AgyAccountConfigFile,
   type AgyAccountConfigView,
+  type AgyAccountQuotaSnapshot,
   type AgyAccountRecord,
   type AgyAccountStateFile,
   type AgyAccountView,
   type CreateAgyAccountInput,
+  type ImportAgyTokenInput,
   type ResolvedAgyAccount,
   type UpdateAgyAccountInput,
 } from "./types.ts";
+import {
+  deleteQuotaSnapshot,
+  readQuotaSnapshot,
+  recordQuotaErrorSnapshot,
+  recordQuotaTierSnapshot,
+  saveQuotaSnapshot,
+} from "./usage.ts";
 
 export interface AgyAccountStoreOptions {
   stateDir?: string;
   configFilePath?: string;
   storageDir?: string;
   autoDetectExistingToolHomes?: boolean;
+  syncUsageOnActiveSession?: boolean;
   customEnv?: Record<string, string>;
   exists?: (candidatePath: string) => boolean;
   baseEnv?: NodeJS.ProcessEnv;
@@ -60,6 +72,7 @@ export class AgyAccountStore {
   private readonly configFilePathOverride?: string;
   private readonly storageDirOverride?: string;
   private readonly autoDetectOverride?: boolean;
+  private readonly syncUsageOverride?: boolean;
   private readonly customEnvOverride?: Record<string, string>;
   private readonly existsFn?: (candidatePath: string) => boolean;
   private readonly baseEnv: NodeJS.ProcessEnv;
@@ -74,6 +87,7 @@ export class AgyAccountStore {
       : undefined;
     this.storageDirOverride = options.storageDir;
     this.autoDetectOverride = options.autoDetectExistingToolHomes;
+    this.syncUsageOverride = options.syncUsageOnActiveSession;
     this.customEnvOverride = options.customEnv;
     this.existsFn = options.exists;
   }
@@ -88,6 +102,7 @@ export class AgyAccountStore {
       configFilePath: this.configFilePathOverride ?? fallbackConfigPath,
       storageDir: this.storageDirOverride,
       autoDetectExistingToolHomes: this.autoDetectOverride,
+      syncUsageOnActiveSession: this.syncUsageOverride,
       customEnv: this.customEnvOverride,
     });
     if (this.fixedStateDir) {
@@ -115,6 +130,30 @@ export class AgyAccountStore {
 
   get accountsDir(): string {
     return path.join(this.stateDir, "accounts");
+  }
+
+  get usageDir(): string {
+    return path.join(this.stateDir, "usage");
+  }
+
+  getQuota(accountId: string): AgyAccountQuotaSnapshot | null {
+    return readQuotaSnapshot(this.usageDir, accountId);
+  }
+
+  saveQuota(snapshot: AgyAccountQuotaSnapshot): AgyAccountQuotaSnapshot {
+    return saveQuotaSnapshot(this.usageDir, snapshot);
+  }
+
+  recordQuotaTier(accountId: string, tier: string): AgyAccountQuotaSnapshot | null {
+    return recordQuotaTierSnapshot(this.usageDir, accountId, tier);
+  }
+
+  recordQuotaError(
+    accountId: string,
+    message: string,
+    nowMs = Date.now(),
+  ): AgyAccountQuotaSnapshot {
+    return recordQuotaErrorSnapshot(this.usageDir, accountId, message, nowMs);
   }
 
   readState(): AgyAccountStateFile {
@@ -166,6 +205,7 @@ export class AgyAccountStore {
     const state = this.readState();
     const realHome = resolveRealHome(this.baseEnv, this.platform);
     const defaultInspection = inspectAccountStatus({ isDefault: true, home: realHome }, nowMs);
+    const defaultQuota = this.getQuota(DEFAULT_ACCOUNT_ID);
     const defaultView: AgyAccountView = {
       id: DEFAULT_ACCOUNT_ID,
       label: DEFAULT_ACCOUNT_LABEL,
@@ -177,12 +217,14 @@ export class AgyAccountStore {
       ...(defaultInspection.expiresAt !== undefined ? { expiresAt: defaultInspection.expiresAt } : {}),
       tokenPath: defaultInspection.tokenPath,
       loginCommand: buildLoginCommand({ isDefault: true, home: realHome }),
+      ...(defaultQuota ? { quota: defaultQuota } : {}),
       createdAt: 0,
       updatedAt: 0,
     };
 
     const isolatedViews = state.accounts.map((record): AgyAccountView => {
       const inspection = inspectAccountStatus({ isDefault: false, home: record.home }, nowMs);
+      const quota = this.getQuota(record.id);
       return {
         id: record.id,
         label: record.label,
@@ -194,6 +236,7 @@ export class AgyAccountStore {
         ...(inspection.expiresAt !== undefined ? { expiresAt: inspection.expiresAt } : {}),
         tokenPath: inspection.tokenPath,
         loginCommand: buildLoginCommand({ isDefault: false, home: record.home }),
+        ...(quota ? { quota } : {}),
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
       };
@@ -272,11 +315,19 @@ export class AgyAccountStore {
       throw new Error(`Account "${label}" already exists`);
     }
 
+    const realHome = resolveRealHome(this.baseEnv, this.platform);
+    const tokenPayload = input.tokenImport
+      ? resolveImportedAgyTokenPayload(input.tokenImport, realHome, this.platform)
+      : undefined;
+
     const id = `${slugifyLabel(label)}-${randomBytes(4).toString("hex")}`;
     const home = input.home?.trim()
-      ? path.resolve(input.home.trim())
+      ? path.resolve(expandRealHomeTemplate(input.home.trim(), realHome, this.platform))
       : path.join(this.accountsDir, id);
     mkdirSync(home, { recursive: true, mode: 0o700 });
+    if (tokenPayload) {
+      writeAccountTokenFile(home, tokenPayload);
+    }
 
     const now = Date.now();
     const record: AgyAccountRecord = {
@@ -288,6 +339,27 @@ export class AgyAccountStore {
     };
 
     state.accounts.push(record);
+    this.writeState(state);
+    return this.listAccounts(now).find((item) => item.id === id)!;
+  }
+
+  importAccountToken(id: string, input: ImportAgyTokenInput): AgyAccountView {
+    if (id === DEFAULT_ACCOUNT_ID) {
+      throw new Error("为避免覆盖本机默认登录态，请先创建或选择隔离账号后再导入 Token");
+    }
+
+    const state = this.readState();
+    const target = state.accounts.find((item) => item.id === id);
+    if (!target) {
+      throw new Error(`Antigravity account not found: ${id}`);
+    }
+
+    const realHome = resolveRealHome(this.baseEnv, this.platform);
+    const payload = resolveImportedAgyTokenPayload(input, realHome, this.platform);
+    writeAccountTokenFile(target.home, payload);
+
+    const now = Date.now();
+    target.updatedAt = now;
     this.writeState(state);
     return this.listAccounts(now).find((item) => item.id === id)!;
   }
@@ -355,6 +427,7 @@ export class AgyAccountStore {
       state.activeAccountId = DEFAULT_ACCOUNT_ID;
     }
     this.writeState(state);
+    deleteQuotaSnapshot(this.usageDir, id);
     return { removedId: id, activeAccountId: state.activeAccountId };
   }
 

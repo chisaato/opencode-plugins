@@ -8,6 +8,7 @@ const STDIO_SERVER_PATH = fileURLToPath(new URL("./stdio-server.mjs", import.met
 const ALWAYS_LOAD_META = { "antigravity/alwaysLoad": true };
 const MAX_CONTROL_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_DEPTH = 2;
+const MAX_TRACKED_DEPTHS = 1000;
 
 export interface BridgeAgentInfo {
   id: string;
@@ -124,7 +125,7 @@ export function extractLastAssistantText(messages: readonly unknown[]): {
 } {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
-    if (!isPlainObject(msg) || msg.type !== "assistant") continue;
+    if (!isPlainObject(msg) || (msg.type !== "assistant" && msg.role !== "assistant")) continue;
     const parts = Array.isArray(msg.content) ? msg.content : [];
     const textChunks: string[] = [];
     for (const part of parts) {
@@ -273,14 +274,25 @@ export class SubagentMcpBridge {
   recordSessionDepth(sessionId: string, depth: number): void {
     if (!sessionId) return;
     const prev = this.sessionDepths.get(sessionId) ?? 0;
-    if (depth > prev) {
-      this.sessionDepths.set(sessionId, depth);
+    const next = Math.max(prev, depth);
+    if (this.sessionDepths.has(sessionId)) {
+      this.sessionDepths.delete(sessionId);
+    } else if (this.sessionDepths.size >= MAX_TRACKED_DEPTHS) {
+      const oldest = this.sessionDepths.keys().next().value;
+      if (oldest) this.sessionDepths.delete(oldest);
     }
+    this.sessionDepths.set(sessionId, next);
   }
 
   getSessionDepth(sessionId?: string): number {
     if (!sessionId) return 0;
     return this.sessionDepths.get(sessionId) ?? 0;
+  }
+
+  deleteSession(sessionId: string): void {
+    if (!sessionId) return;
+    this.sessionDepths.delete(sessionId);
+    this.parentChildren.delete(sessionId);
   }
 
   buildMcpServerConfig(context: {
@@ -333,6 +345,7 @@ export class SubagentMcpBridge {
     await Promise.all(cancelers.map((fn) => fn().catch(() => {})));
     this.childCancelers.clear();
     this.parentChildren.clear();
+    this.sessionDepths.clear();
 
     for (const socket of [...this.sockets]) {
       socket.destroy();

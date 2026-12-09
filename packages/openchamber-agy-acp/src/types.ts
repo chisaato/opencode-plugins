@@ -1,7 +1,9 @@
 import type {
   AgyAccountConfigFile,
   AgyAccountConfigView,
+  AgyAccountQuotaSnapshot,
   AgyAccountView,
+  ImportAgyTokenInput,
 } from "@misakacloud/opencode-agy-acp/accounts";
 import type { AgySessionStepsRecord } from "@misakacloud/opencode-agy-acp/steps";
 
@@ -15,6 +17,32 @@ export interface AccountsSnapshotResponse {
 export interface CreateAccountBody {
   label: string;
   home?: string;
+  tokenImport?: ImportAgyTokenInput;
+}
+
+export interface ImportTokenBody {
+  tokenJson?: string;
+  sourcePath?: string;
+}
+
+export interface QueryUsageResponse extends AccountsSnapshotResponse {
+  quota: AgyAccountQuotaSnapshot;
+  account: AgyAccountView;
+}
+
+export interface StartOidcLoginResponse extends AccountsSnapshotResponse {
+  sessionId: string;
+  accountId: string;
+  authUrl: string;
+}
+
+export interface CompleteOidcLoginBody {
+  sessionId: string;
+  codeOrUrl: string;
+}
+
+export interface CancelOidcLoginResponse {
+  cancelled: boolean;
 }
 
 export interface UpdateAccountBody {

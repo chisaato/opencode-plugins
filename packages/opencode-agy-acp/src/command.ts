@@ -1,7 +1,9 @@
 import type { Plugin } from "@opencode/plugin";
 import {
   DEFAULT_STORAGE_SUBDIR,
+  fetchAccountQuota,
   type AgyAccountConfigView,
+  type AgyAccountQuotaSnapshot,
   type AgyAccountStore,
   type AgyAccountView,
 } from "./accounts/index.ts";
@@ -18,6 +20,8 @@ const USAGE_TEXT = [
   "  list                              查看所有 Antigravity 账号及登录状态",
   "  use <id|label>                    切换当前使用的 Antigravity 账号",
   "  add <label> [home]                新增隔离 HOME 账号并输出登录命令",
+  "  import <id|label> <tokenFile>     从本地 Token 文件导入凭证到指定隔离账号",
+  "  usage [id|label]                  手动查询指定账号（默认当前激活账号）的配额用量",
   "  rename <id|label> <newLabel>      修改隔离账号名称",
   "  remove <id>                       移除隔离账号配置（不删除目录文件）",
   "  env [id|label]                    输出对应账号的手动终端登录命令",
@@ -26,6 +30,7 @@ const USAGE_TEXT = [
   "  config env <KEY=VALUE>            设置自定义回填环境变量（支持 ~ 或 ${REAL_HOME}）",
   "  config unset <KEY>                删除自定义回填环境变量",
   "  config autodetect <on|off>        开关“按真实目录存在性自动探测工具目录”",
+  "  config activesync <on|off>        开关“活跃会话对话后同步用量（每 10 分钟最多一次）”",
   "  help                              显示本帮助",
 ].join("\n");
 
@@ -54,6 +59,7 @@ export function formatConfigSummary(cfg: AgyAccountConfigView): string {
     `存储路径配置: ${cfg.storageDir}`,
     `实际存储绝对路径: ${cfg.resolvedStorageDir}`,
     `存在性探测工具目录: ${cfg.autoDetectExistingToolHomes ? "开启 (on)" : "关闭 (off)"}`,
+    `活跃会话同步用量: ${cfg.syncUsageOnActiveSession ? "开启 (on)" : "关闭 (off)"}`,
     `自定义回填环境变量 (${envEntries.length}):`,
     ...(envEntries.length > 0
       ? envEntries.map(([k, v]) => `  - ${k}=${v}`)
@@ -129,18 +135,31 @@ function handleConfigCommand(
     };
   }
 
+  if (action === "activesync") {
+    const val = (args[2] ?? "").toLowerCase();
+    if (val !== "on" && val !== "off" && val !== "true" && val !== "false") {
+      throw new Error("用法：/agy-account config activesync <on|off>");
+    }
+    const enabled = val === "on" || val === "true";
+    const updated = store.updateConfig({ syncUsageOnActiveSession: enabled });
+    return {
+      text: `已${enabled ? "开启" : "关闭"}活跃会话同步用量。\n\n${formatConfigSummary(updated)}`,
+    };
+  }
+
   throw new Error(`未知 config 子命令 "${action}"。\n\n${USAGE_TEXT}`);
 }
 
 export interface RegisterAccountCommandOptions {
   store: AgyAccountStore;
   onAccountChanged?: (activeId: string) => Promise<void> | void;
+  onAccountsMutated?: () => Promise<void> | void;
 }
 
 export function executeAccountCommandArgs(
   rawArgs: string,
   store: AgyAccountStore,
-): { text: string; changedActiveId?: string } {
+): { text: string; changedActiveId?: string; mutated?: boolean } {
   const args = splitCommandArgs(rawArgs.trim());
   const sub = (args[0] ?? "list").toLowerCase();
 
@@ -180,7 +199,7 @@ export function executeAccountCommandArgs(
     if (switched.status === "unauthenticated" || switched.status === "expired") {
       lines.push("", "该账号尚未登录或凭证已过期，请在终端手动执行以下命令后使用：", switched.loginCommand);
     }
-    return { text: lines.join("\n"), changedActiveId: switched.id };
+    return { text: lines.join("\n"), changedActiveId: switched.id, mutated: true };
   }
 
   if (sub === "add" || sub === "create") {
@@ -200,6 +219,7 @@ export function executeAccountCommandArgs(
         "",
         `登录完成后可执行 \`/agy-account use ${created.id}\` 切换到该账号。`,
       ].join("\n"),
+      mutated: true,
     };
   }
 
@@ -213,6 +233,7 @@ export function executeAccountCommandArgs(
     const updated = store.updateAccount(target.id, { label: nextLabel });
     return {
       text: `已更新账号名称: ${updated.label} (${updated.id})`,
+      mutated: true,
     };
   }
 
@@ -226,6 +247,24 @@ export function executeAccountCommandArgs(
     return {
       text: `已移除账号配置 ${resolved.label} (${result.removedId})，当前激活账号：${result.activeAccountId}。`,
       changedActiveId: result.activeAccountId,
+      mutated: true,
+    };
+  }
+
+  if (sub === "import") {
+    const targetQuery = args[1]?.trim();
+    const sourcePath = args.slice(2).join(" ").trim();
+    if (!targetQuery || !sourcePath) {
+      throw new Error("用法：/agy-account import <id|label> <tokenFilePath>");
+    }
+    const resolved = store.resolveAccount(targetQuery);
+    const updated = store.importAccountToken(resolved.id, { sourcePath });
+    return {
+      text: [
+        `已为账号 ${updated.label} (${updated.id}) 导入 Token。`,
+        `状态: ${STATUS_LABELS[updated.status]}${updated.email ? ` <${updated.email}>` : ""}`,
+      ].join("\n"),
+      mutated: true,
     };
   }
 
@@ -246,6 +285,39 @@ export function executeAccountCommandArgs(
   throw new Error(`未知子命令 "${sub}"。\n\n${USAGE_TEXT}`);
 }
 
+function formatQuotaSummary(label: string, snapshot: AgyAccountQuotaSnapshot): string {
+  const lines = [
+    `账号 ${label} (${snapshot.accountId}) 用量配额${snapshot.tier ? ` [${snapshot.tier}]` : ""}：`,
+  ];
+  for (const group of snapshot.groups) {
+    lines.push(`- ${group.name}`);
+    for (const bucket of group.buckets) {
+      const pct =
+        bucket.remainingFraction !== null
+          ? `剩余 ${Math.round(bucket.remainingFraction * 100)}%`
+          : "已禁用";
+      const reset = bucket.resetTime ? ` (重置: ${bucket.resetTime})` : "";
+      lines.push(`  • ${bucket.name}: ${pct}${reset}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export async function executeAccountCommandAsync(
+  rawArgs: string,
+  store: AgyAccountStore,
+): Promise<{ text: string; changedActiveId?: string; mutated?: boolean }> {
+  const args = splitCommandArgs(rawArgs.trim());
+  const sub = (args[0] ?? "list").toLowerCase();
+  if (sub === "usage" || sub === "quota") {
+    const targetQuery = args.slice(1).join(" ").trim() || undefined;
+    const resolved = store.resolveAccount(targetQuery);
+    const snapshot = await fetchAccountQuota(store, resolved.id, { source: "manual" });
+    return { text: formatQuotaSummary(resolved.label, snapshot) };
+  }
+  return executeAccountCommandArgs(rawArgs, store);
+}
+
 export async function registerAccountCommand(
   ctx: Parameters<Plugin.Plugin["setup"]>[0],
   options: RegisterAccountCommandOptions,
@@ -253,20 +325,26 @@ export async function registerAccountCommand(
   await ctx.command.transform((editor) => {
     editor.add({
       name: "agy-account",
-      description: "查看或切换 Antigravity 隔离账号 [list|use|add|rename|remove|env|config]",
+      description:
+        "查看或切换 Antigravity 隔离账号 [list|use|add|import|usage|rename|remove|env|config]",
       async execute(input) {
         let outputText: string;
         let changedActiveId: string | undefined;
+        let mutated = false;
         try {
-          const res = executeAccountCommandArgs(input.prompt.text, options.store);
+          const res = await executeAccountCommandAsync(input.prompt.text, options.store);
           outputText = res.text;
           changedActiveId = res.changedActiveId;
+          mutated = Boolean(res.mutated);
         } catch (err) {
           outputText = err instanceof Error ? err.message : String(err);
         }
 
         if (changedActiveId && options.onAccountChanged) {
           await Promise.resolve(options.onAccountChanged(changedActiveId)).catch(() => {});
+        }
+        if (mutated && options.onAccountsMutated) {
+          await Promise.resolve(options.onAccountsMutated()).catch(() => {});
         }
 
         await ctx.session.synthetic({

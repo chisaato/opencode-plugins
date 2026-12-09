@@ -1,10 +1,16 @@
 # @misakacloud/opencode-agy-acp
 
-OpenCode V2 插件：通过本机 `agy acp`（Agent Client Protocol）与本地 OpenAI-compatible 代理桥接，将 Antigravity（`agy`）作为独立 Provider 接入 OpenCode。
+OpenCode V2 插件：通过 AI SDK V3 (`aisdk:@misakacloud/opencode-agy-acp`) 直接桥接本机 `agy acp`（Agent Client Protocol），将 Antigravity（`agy`）作为独立 Provider 接入 OpenCode。
 
 > **说明**：由于谷歌政策不明朗，该插件暂不发布到 npm。如需安装，请从源码运行。
 
 与其他插件、客户端、多账号及会话机制的配合情况，见 [兼容性说明](./COMPATIBILITY.md)。
+
+## 运行中交互
+
+- AGY 主会话运行时，纯文本 steer 输入会立即发送到当前 ACP 会话，不等待当前回复结束；同一消息不会在后续模型步骤重复发送。发送失败或会话尚未就绪时保留正常排队行为。
+- 带附件的输入由 OpenCode 正常排队、解析，不会只发送文字而丢掉附件。目前 ACP 提示转换支持内嵌图片；不支持的附件会明确报错。
+- AGY 的 `elicitation/create` 选择题使用 OpenCode 原生 `question` 交互，支持单选、多选及自由填写。答案按原 schema key 和选项 ID 回传；空答案不会默认选中第一项，取消会回传 `cancel`。等待答案期间仍可停止当前运行。
 
 ## 前置条件
 
@@ -70,7 +76,7 @@ bun install
 - **隔离原理**：默认 `System Default` 直接复用本机当前已登录的 AGY 账号（不修改 `HOME`），从第 2 个添加的隔离账号起使用独立 `HOME` + `SSH_CONNECTION="127.0.0.1 0 127.0.0.1 0"` 写入独立目录下的 `antigravity-oauth-token`。
 - **动态环境变量回填**：不再硬编码强制注入固定的工具目录；默认仅当真实 `HOME` 下对应工具目录实际存在且父环境未设置时才回填（可通过 `autoDetectExistingToolHomes: false` 关闭），并支持通过 `env` 配置补充或覆盖你本机特有的任意环境变量。
 - **存储路径规则**：共享配置保存在 `<OpenCode配置目录>/opencode-agy-acp.json`。`storageDir` 未填写或为相对路径时，从 OpenCode 配置目录（`OPENCODE_CONFIG_DIR` > `XDG_CONFIG_HOME/opencode` > `~/.config/opencode`）往下算，默认为 `<OpenCode配置目录>/opencode-agy-acp`；填写 `~/...` 或绝对路径则直接定位到对应目录（也可通过 `OPENCODE_AGY_STORAGE_DIR` 覆盖）。
-- **安全约定**：插件不会自动弹出浏览器或替你执行登录；新增或遇到未登录账号时，会给出隔离命令提示，由用户在终端自行执行 `agy acp --login` 完成登录。
+- **登录与授权**：支持两种方式——在 OpenCode 连接或 OpenChamber **AGY 账号**页通过 `agy acp --login` 发起 Google OIDC 授权并尝试打开浏览器完成回调（`auto` / `oidc` 模式），或选择仅绑定并复制隔离环境变量的 `agy acp --login` 命令在终端手动执行（`bind` 模式）。
 
 四端入口共享同一份配置与账号状态：
 
@@ -89,11 +95,11 @@ bun run ./packages/opencode-agy-acp/src/cli.ts config env MY_VAR=~/val
 
 ## 工作方式（原型说明）
 
-- **协议桥接**：插件通过 `@agentclientprotocol/sdk` 启动 `agy acp --stdio` 子进程，并在 `127.0.0.1` 随机端口提供本地 OpenAI-compatible 代理（使用 `/__acp/v1` 前缀）。
+- **协议桥接**：插件通过 `@opencode` AI SDK V3 接口（`aisdk:@misakacloud/opencode-agy-acp` / `AgyLanguageModel`）直连 `@agentclientprotocol/sdk` 拉起的 `agy acp --stdio` 子进程，不再需要本地 HTTP 中转代理，原生支持流式思考、工具调用状态/结果卡片与 `elicitation` 交互。
 - **OpenCode 数据库持久化与中途切模型续接**：借助 OpenCode 插件存储（`ctx.storage`）持久化 `accountId + openCodeSessionID + cwd → agySessionId` 映射；进程重启或空闲回收后优先通过 ACP `loadSession` 恢复原会话。当同一 OpenCode 会话从其他模型中途切到 Antigravity 时，首个新建 AGY 会话会自动附带前置对话摘要上下文，后续轮次保持增量发送。
 - **上下文窗口**：由于 `agy acp` 协议本身不返回模型 `context` 上限，模型默认上限保守设为 `510K`（`510_000`）。
 - **与 BillionContext / Hindsight 条件共存**：
-  - OpenCode → 插件本地代理采用 `/__acp/` 前缀，避免被 OpenCode 侧 BillionContext 误拦截；同时自动合并末尾连续 `user` 消息。
+  - 由于走 AI SDK V3 直连 ACP（已下线本地 OpenAI HTTP 代理），OpenCode 侧针对 HTTP Provider 的 BillionContext 拦截不会误触发；同时 `extractAgyPromptFromV3` 会自动合并末尾连续 `user` 消息，保留 Hindsight 等插件注入的上下文。
   - 若检测到本机运行了真实 HTTP `BILLION_CONTEXT_PROXY`（非 `billion-context.inline`），插件会自动通过 `CLOUD_CODE_URL` / `--cloud_code_endpoint` 将 `agy acp` 的上游请求接入 BillionContext。
   - 若检测到目标账号 `.gemini/config/hooks.json` 挂载了 Hindsight hook，插件会按需生成只读影子 `--gemini-dir` 剥离其中的 Hindsight hook（不修改用户原 `~/.gemini`），保留全部登录态与 MCP 配置并避免双端重复检索记忆。
 - **影子配置 MCP Bridge（AGY 调度 OpenCode 子代理）**：

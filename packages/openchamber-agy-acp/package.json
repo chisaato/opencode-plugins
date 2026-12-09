@@ -32,7 +32,7 @@
   "license": "MIT",
   "devDependencies": {
     "@misakacloud/opencode-agy-acp": "workspace:*",
-    "@openchamber/sdk": "^2.7.3",
+    "@openchamber/sdk": "^2.9.1",
     "@types/bun": "latest",
     "@types/node": "^25.6.0",
     "typescript": "^6.0.3",
@@ -41,7 +41,7 @@
   "openchamber": {
     "apiVersion": 1,
     "engines": {
-      "openchamber": ">=1.22.0"
+      "openchamber": ">=2.9.0"
     },
     "id": "opencode-agy-acp",
     "name": "Antigravity (AGY)",
@@ -71,9 +71,21 @@
         "defaultExpanded": true,
         "requiresProject": false
       },
+      "providerAccounts": true,
+      "quota": {
+        "providers": []
+      },
       "service": {
         "entry": "service/main.js",
-        "runtime": "host"
+        "runtime": "host",
+        "provides": [
+          "quota"
+        ],
+        "permissions": {
+          "exec": [
+            "agy"
+          ]
+        }
       },
       "attach": false
     }

@@ -1,5 +1,6 @@
 import { createDefaultAccountStore } from "@misakacloud/opencode-agy-acp/accounts";
-import { createServiceServer } from "./app";
+import { createServiceHost } from "@openchamber/sdk";
+import { createServiceServer, type ServiceOptions } from "./app";
 
 const portValue = process.env.OPENCHAMBER_SERVICE_PORT ?? "";
 const port = Number(portValue);
@@ -12,9 +13,19 @@ if (!token?.trim()) {
   throw new Error("OPENCHAMBER_SERVICE_TOKEN is required");
 }
 
+let providerAccounts: ServiceOptions["providerAccounts"];
+if (process.env.OPENCHAMBER_HOST_CALLBACK_URL?.trim()) {
+  try {
+    providerAccounts = createServiceHost({ env: process.env }).providerAccounts;
+  } catch {
+    providerAccounts = undefined;
+  }
+}
+
 const server = createServiceServer({
   store: createDefaultAccountStore(),
   token,
+  providerAccounts,
 });
 server.listen(port, "127.0.0.1");
 

@@ -45,7 +45,10 @@ const DEFAULT_REAPER_INTERVAL_MS = 60_000;
 export class AgySessionPool {
   // 按 accountId -> sessionID -> cwd 三层隔离进程，确保切号后不复用旧账号的常驻子进程
   private readonly sessions = new Map<string, Map<string, Map<string, PoolEntry>>>();
+  private readonly pendingCreations = new Map<string, Promise<PoolEntry>>();
+  private readonly inFlightDisposals = new Set<Promise<void>>();
   private reaper: NodeJS.Timeout | null = null;
+  private closed = false;
   private readonly command: string;
   private readonly bindingStore?: AgySessionBindingStore;
   private readonly prepareLaunch?: (
@@ -76,7 +79,7 @@ export class AgySessionPool {
   }
 
   private ensureReaper(): void {
-    if (this.reaper) return;
+    if (this.reaper || this.closed) return;
     this.reaper = setInterval(() => {
       const now = Date.now();
       for (const [accountId, bySession] of this.sessions.entries()) {
@@ -107,18 +110,137 @@ export class AgySessionPool {
     this.reaper.unref?.();
   }
 
-  private async disposeEntry(entry: PoolEntry): Promise<void> {
-    try {
-      await entry.client.close();
-    } catch (err) {
-      log.debug("[opencode-agy-acp] close error", err);
-    } finally {
+  private disposeEntry(entry: PoolEntry): Promise<void> {
+    const task = (async () => {
       try {
-        entry.cleanup?.();
+        await entry.client.close();
       } catch (err) {
-        log.debug("[opencode-agy-acp] cleanup error", err);
+        log.debug("[opencode-agy-acp] close error", err);
+      } finally {
+        try {
+          entry.cleanup?.();
+        } catch (err) {
+          log.debug("[opencode-agy-acp] cleanup error", err);
+        }
       }
+    })().finally(() => {
+      this.inFlightDisposals.delete(task);
+    });
+    this.inFlightDisposals.add(task);
+    return task;
+  }
+
+  private getPooledEntry(accountId: string, sessionKey: string, cwd: string): PoolEntry | undefined {
+    return this.sessions.get(accountId)?.get(sessionKey)?.get(cwd);
+  }
+
+  private setPooledEntry(accountId: string, sessionKey: string, cwd: string, entry: PoolEntry): void {
+    let bySession = this.sessions.get(accountId);
+    if (!bySession) {
+      bySession = new Map();
+      this.sessions.set(accountId, bySession);
     }
+    let byCwd = bySession.get(sessionKey);
+    if (!byCwd) {
+      byCwd = new Map();
+      bySession.set(sessionKey, byCwd);
+    }
+    byCwd.set(cwd, entry);
+  }
+
+  private async ensurePooledEntry(
+    accountId: string,
+    sessionKey: string,
+    cwd: string,
+    account: ResolvedAgyAccount | undefined,
+    isChildSession: boolean,
+  ): Promise<PoolEntry> {
+    const existing = this.getPooledEntry(accountId, sessionKey, cwd);
+    if (existing && existing.client.isAlive) {
+      if (isChildSession && !existing.isChildSession) {
+        existing.isChildSession = true;
+      }
+      return existing;
+    }
+
+    const creationKey = `${accountId}\0${sessionKey}\0${cwd}`;
+    const inflight = this.pendingCreations.get(creationKey);
+    if (inflight) {
+      const entry = await inflight;
+      if (isChildSession && !entry.isChildSession) {
+        entry.isChildSession = true;
+      }
+      return entry;
+    }
+
+    const task = (async (): Promise<PoolEntry> => {
+      const current = this.getPooledEntry(accountId, sessionKey, cwd);
+      if (current) {
+        if (current.client.isAlive) {
+          return current;
+        }
+        const bySession = this.sessions.get(accountId);
+        const byCwd = bySession?.get(sessionKey);
+        byCwd?.delete(cwd);
+        if (byCwd && byCwd.size === 0) bySession?.delete(sessionKey);
+        if (bySession && bySession.size === 0) this.sessions.delete(accountId);
+        await this.disposeEntry(current);
+      }
+
+      if (this.closed) {
+        throw new Error("AgySessionPool is closed");
+      }
+
+      const persistedSessionId = this.bindingStore
+        ? await this.bindingStore.get(accountId, sessionKey, cwd)
+        : undefined;
+      if (this.closed) {
+        throw new Error("AgySessionPool is closed");
+      }
+
+      const launch =
+        this.prepareLaunch?.(account, {
+          sessionKey,
+          cwd,
+          isolated: false,
+          isChildSession,
+        }) ?? {};
+      const bindingStore = this.bindingStore;
+
+      const entry: PoolEntry = {
+        client: new AgyAcpClient(cwd, {
+          command: this.command,
+          account,
+          persistedSessionId,
+          onSessionCreated: bindingStore
+            ? (agySessionId) => bindingStore.set(accountId, sessionKey, cwd, agySessionId)
+            : undefined,
+          extraArgs: launch.extraArgs,
+          extraEnv: launch.extraEnv,
+        }),
+        lastUsedAt: Date.now(),
+        chain: Promise.resolve(),
+        isChildSession,
+        activeCount: 0,
+        cleanup: launch.cleanup,
+      };
+
+      if (this.closed) {
+        await this.disposeEntry(entry);
+        throw new Error("AgySessionPool is closed");
+      }
+
+      this.setPooledEntry(accountId, sessionKey, cwd, entry);
+      this.ensureReaper();
+      return entry;
+    })().finally(() => {
+      if (this.pendingCreations.get(creationKey) === task) {
+        this.pendingCreations.delete(creationKey);
+      }
+    });
+
+    this.pendingCreations.set(creationKey, task);
+    return task;
   }
 
   async runInSession<T>(
@@ -158,59 +280,14 @@ export class AgySessionPool {
     }
 
     const accountId = account?.id ?? DEFAULT_ACCOUNT_ID;
-    let bySession = this.sessions.get(accountId);
-    if (!bySession) {
-      bySession = new Map();
-      this.sessions.set(accountId, bySession);
-    }
+    const currentEntry = await this.ensurePooledEntry(
+      accountId,
+      sessionKey,
+      cwd,
+      account,
+      isChildSession,
+    );
 
-    let byCwd = bySession.get(sessionKey);
-    if (!byCwd) {
-      byCwd = new Map();
-      bySession.set(sessionKey, byCwd);
-    }
-
-    let entry = byCwd.get(cwd);
-    if (!entry || !entry.client.isAlive) {
-      if (entry) {
-        void this.disposeEntry(entry);
-      }
-      const launch =
-        this.prepareLaunch?.(account, {
-          sessionKey,
-          cwd,
-          isolated,
-          isChildSession,
-        }) ?? {};
-      const persistedSessionId = this.bindingStore
-        ? await this.bindingStore.get(accountId, sessionKey, cwd)
-        : undefined;
-      const bindingStore = this.bindingStore;
-
-      entry = {
-        client: new AgyAcpClient(cwd, {
-          command: this.command,
-          account,
-          persistedSessionId,
-          onSessionCreated: bindingStore
-            ? (agySessionId) => bindingStore.set(accountId, sessionKey, cwd, agySessionId)
-            : undefined,
-          extraArgs: launch.extraArgs,
-          extraEnv: launch.extraEnv,
-        }),
-        lastUsedAt: Date.now(),
-        chain: Promise.resolve(),
-        isChildSession,
-        activeCount: 0,
-        cleanup: launch.cleanup,
-      };
-      byCwd.set(cwd, entry);
-      this.ensureReaper();
-    } else if (isChildSession && !entry.isChildSession) {
-      entry.isChildSession = true;
-    }
-
-    const currentEntry = entry;
     const run = currentEntry.chain.then(async () => {
       currentEntry.activeCount += 1;
       currentEntry.lastUsedAt = Date.now();
@@ -226,6 +303,42 @@ export class AgySessionPool {
       () => undefined,
     );
     return run;
+  }
+
+  /**
+   * Deliver a steer prompt to an already-running session, bypassing the serial chain.
+   * Scans across account buckets if the active account changed mid-turn.
+   */
+  steerInSession<T>(
+    sessionKey: string,
+    cwd: string,
+    account: ResolvedAgyAccount | undefined,
+    fn: (client: AgyAcpClient) => Promise<T>,
+  ): { handled: true; result: Promise<T> } | { handled: false } {
+    const accountId = account?.id ?? DEFAULT_ACCOUNT_ID;
+    const direct = this.sessions.get(accountId)?.get(sessionKey)?.get(cwd);
+    if (direct && direct.client.isAlive && direct.activeCount > 0) {
+      direct.lastUsedAt = Date.now();
+      return { handled: true, result: fn(direct.client) };
+    }
+
+    for (const bySession of this.sessions.values()) {
+      const byCwd = bySession.get(sessionKey);
+      if (!byCwd) continue;
+      const exactCwd = byCwd.get(cwd);
+      if (exactCwd && exactCwd.client.isAlive && exactCwd.activeCount > 0) {
+        exactCwd.lastUsedAt = Date.now();
+        return { handled: true, result: fn(exactCwd.client) };
+      }
+      for (const candidate of byCwd.values()) {
+        if (candidate.client.isAlive && candidate.activeCount > 0) {
+          candidate.lastUsedAt = Date.now();
+          return { handled: true, result: fn(candidate.client) };
+        }
+      }
+    }
+
+    return { handled: false };
   }
 
   async cancelSession(sessionID: string): Promise<boolean> {
@@ -280,11 +393,16 @@ export class AgySessionPool {
   }
 
   async closeAll(): Promise<void> {
+    this.closed = true;
     if (this.reaper) {
       clearInterval(this.reaper);
       this.reaper = null;
     }
-    const closing: Promise<void>[] = [];
+    const pending = [...this.pendingCreations.values()];
+    if (pending.length > 0) {
+      await Promise.allSettled(pending);
+    }
+    const closing: Promise<void>[] = [...this.inFlightDisposals];
     for (const bySession of this.sessions.values()) {
       for (const byCwd of bySession.values()) {
         for (const entry of byCwd.values()) {

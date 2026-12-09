@@ -44,8 +44,9 @@ if (!VERSION_RE.test(version)) {
   throw new Error(`推导出的版本无效：${version}`);
 }
 
-// 构建运行产物（service/main.js、panel/main.js、page/main.js、status/main.js）。
+// 构建运行产物（service/main.js、panel/main.js、page/main.js、status/main.js）并校验扩展清单。
 execFileSync("bun", ["run", "build"], { cwd: root, stdio: "inherit" });
+execFileSync("bun", ["run", "check:guest"], { cwd: root, stdio: "inherit" });
 
 // 在临时目录组装，不在工作区里改 package.json 的版本。
 const stage = await mkdtemp(join(tmpdir(), "oc-ext-"));

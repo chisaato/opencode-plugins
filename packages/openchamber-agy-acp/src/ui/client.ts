@@ -7,12 +7,17 @@ import { HostRequestError, type HostClient, type HostRequestErrorCode } from "@o
 import type { Tone } from "@openchamber/sdk/ui";
 import type {
   AccountsSnapshotResponse,
+  CancelOidcLoginResponse,
   ClearStepsResponse,
+  CompleteOidcLoginBody,
   CreateAccountBody,
   DeleteSessionStepsResponse,
   ErrorResponse,
+  ImportTokenBody,
+  QueryUsageResponse,
   RemoveAccountResponse,
   SessionStepsResponse,
+  StartOidcLoginResponse,
   StepsListResponse,
   UpdateAccountBody,
   UpdateConfigBody,
@@ -106,6 +111,17 @@ export interface AgyAccountClient {
     id: string,
     body: UpdateAccountBody,
   ) => Promise<AccountsSnapshotResponse & { account: AgyAccountView }>;
+  importToken: (
+    id: string,
+    body: ImportTokenBody,
+  ) => Promise<AccountsSnapshotResponse & { account: AgyAccountView }>;
+  queryUsage: (id: string) => Promise<QueryUsageResponse>;
+  startOidcLogin: (id: string) => Promise<StartOidcLoginResponse>;
+  completeOidcLogin: (
+    id: string,
+    body: CompleteOidcLoginBody,
+  ) => Promise<AccountsSnapshotResponse & { account: AgyAccountView }>;
+  cancelOidcLogin: (id: string, sessionId?: string) => Promise<CancelOidcLoginResponse>;
   remove: (id: string) => Promise<AccountsSnapshotResponse & RemoveAccountResponse>;
   setActive: (id: string) => Promise<AccountsSnapshotResponse & { account: AgyAccountView }>;
   getConfig: () => Promise<AgyAccountConfigView>;
@@ -144,6 +160,21 @@ export function createAgyAccountClient(host: HostClient): AgyAccountClient {
     list: () => requestJson("GET", "/api/accounts"),
     create: (body) => requestJson("POST", "/api/accounts", body),
     update: (id, body) => requestJson("PATCH", `/api/accounts/${encodeURIComponent(id)}`, body),
+    importToken: (id, body) =>
+      requestJson("POST", `/api/accounts/${encodeURIComponent(id)}/token`, body),
+    queryUsage: (id) =>
+      requestJson("POST", `/api/accounts/${encodeURIComponent(id)}/usage`),
+    startOidcLogin: (id) =>
+      requestJson("POST", `/api/accounts/${encodeURIComponent(id)}/oidc/start`),
+    completeOidcLogin: (id, body) =>
+      requestJson("POST", `/api/accounts/${encodeURIComponent(id)}/oidc/complete`, body),
+    cancelOidcLogin: (id, sessionId) =>
+      requestJson(
+        "DELETE",
+        sessionId
+          ? `/api/accounts/${encodeURIComponent(id)}/oidc?sessionId=${encodeURIComponent(sessionId)}`
+          : `/api/accounts/${encodeURIComponent(id)}/oidc`,
+      ),
     remove: (id) => requestJson("DELETE", `/api/accounts/${encodeURIComponent(id)}`),
     setActive: (id) => requestJson("POST", "/api/accounts/active", { id }),
     getConfig: () => requestJson("GET", "/api/config"),
@@ -155,6 +186,32 @@ export function createAgyAccountClient(host: HostClient): AgyAccountClient {
       requestJson("DELETE", `/api/steps/${encodeURIComponent(sessionId)}`),
     clearSteps: () => requestJson("DELETE", "/api/steps"),
   };
+}
+
+export async function tryCopyText(host: HostClient, text: string): Promise<boolean> {
+  try {
+    await host.writeClipboard(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function openExternalUrl(host: HostClient, url: string): Promise<boolean> {
+  try {
+    await host.openUrl(url);
+    return true;
+  } catch {
+    try {
+      if (typeof window !== "undefined" && typeof window.open === "function") {
+        const opened = window.open(url, "_blank", "noopener,noreferrer");
+        return Boolean(opened);
+      }
+    } catch {
+      // ignore fallback failure
+    }
+    return false;
+  }
 }
 
 export async function copyLoginCommand(host: HostClient, command: string): Promise<boolean> {

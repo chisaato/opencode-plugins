@@ -47,6 +47,9 @@ export function readAccountConfigFile(configFilePath: string): AgyAccountConfigF
     if (typeof parsed.autoDetectExistingToolHomes === "boolean") {
       out.autoDetectExistingToolHomes = parsed.autoDetectExistingToolHomes;
     }
+    if (typeof parsed.syncUsageOnActiveSession === "boolean") {
+      out.syncUsageOnActiveSession = parsed.syncUsageOnActiveSession;
+    }
     const envMap = sanitizeEnvMap(parsed.env);
     if (Object.keys(envMap).length > 0) {
       out.env = envMap;
@@ -77,6 +80,10 @@ export function writeAccountConfigFile(
     next.autoDetectExistingToolHomes = patch.autoDetectExistingToolHomes;
   }
 
+  if (patch.syncUsageOnActiveSession !== undefined) {
+    next.syncUsageOnActiveSession = patch.syncUsageOnActiveSession;
+  }
+
   if (patch.env !== undefined) {
     const cleaned = sanitizeEnvMap(patch.env);
     if (Object.keys(cleaned).length === 0) {
@@ -99,6 +106,7 @@ export interface ResolveAccountConfigOptions {
   configFilePath?: string;
   storageDir?: string;
   autoDetectExistingToolHomes?: boolean;
+  syncUsageOnActiveSession?: boolean;
   customEnv?: Record<string, string>;
 }
 
@@ -121,6 +129,9 @@ export function resolveEffectiveAccountConfig(
   const autoDetectExistingToolHomes =
     options.autoDetectExistingToolHomes ?? fileCfg.autoDetectExistingToolHomes ?? true;
 
+  const syncUsageOnActiveSession =
+    options.syncUsageOnActiveSession ?? fileCfg.syncUsageOnActiveSession ?? true;
+
   const mergedEnv: Record<string, string> = {
     ...(fileCfg.env ?? {}),
     ...sanitizeEnvMap(options.customEnv),
@@ -132,6 +143,7 @@ export function resolveEffectiveAccountConfig(
     storageDir,
     resolvedStorageDir: resolveStorageDir(storageDir, baseEnv, platform),
     autoDetectExistingToolHomes,
+    syncUsageOnActiveSession,
     env: mergedEnv,
   };
 }

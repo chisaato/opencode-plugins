@@ -24,7 +24,49 @@ export {
   type ToolHomeEnvOptions,
 } from "./env.ts";
 export { getTokenFilePath, inspectAccountStatus } from "./inspect.ts";
+export {
+  AgyOidcSessionManager,
+  extractAgyOAuthUrl,
+  normalizeSubmittedOidcCode,
+  startAgyOidcLogin,
+  type AgyOidcLoginSession,
+  type CompleteAgyOidcResult,
+  type OidcLoginProcess,
+  type OidcSpawnFn,
+  type StartAgyOidcLoginOptions,
+  type StartAgyOidcResult,
+} from "./oidc-login.ts";
+export {
+  AgyCredentialSync,
+  formatAgyCredentialLabel,
+  readAgyCredentialAccountId,
+  watchAgyAccountStoreFile,
+  type AgyCredentialActivateLike,
+  type AgyCredentialValueLike,
+  type AgyIntegrationConnectionLike,
+  type AgyIntegrationOAuthLike,
+  type AgyIntegrationSyncClientLike,
+  type CreateAgyCredentialSyncOptions,
+} from "./credential-sync.ts";
 export { AgyAccountStore, createDefaultAccountStore, type AgyAccountStoreOptions } from "./store.ts";
+export {
+  normalizeImportedAgyTokenPayload,
+  resolveImportedAgyTokenPayload,
+  writeAccountTokenFile,
+} from "./token-import.ts";
+export {
+  deleteQuotaSnapshot,
+  fetchAccountQuota,
+  maybeRefreshActiveAccountQuota,
+  parseAgyUsageOutput,
+  readQuotaSnapshot,
+  recordQuotaErrorSnapshot,
+  recordQuotaTierSnapshot,
+  saveQuotaSnapshot,
+  type ActiveUsageSyncOptions,
+  type FetchAccountQuotaOptions,
+  type UsageCommandRunner,
+} from "./usage.ts";
 export {
   ACCOUNTS_STATE_VERSION,
   CONFIG_FILE_NAME,
@@ -34,11 +76,16 @@ export {
   type AgyAccountConfigFile,
   type AgyAccountConfigView,
   type AgyAccountInspection,
+  type AgyAccountQuotaSnapshot,
   type AgyAccountRecord,
   type AgyAccountStateFile,
   type AgyAccountStatusKind,
   type AgyAccountView,
+  type AgyQuotaBucket,
+  type AgyQuotaGroup,
+  type AgyQuotaSource,
   type CreateAgyAccountInput,
+  type ImportAgyTokenInput,
   type ResolvedAgyAccount,
   type UpdateAgyAccountInput,
 } from "./types.ts";

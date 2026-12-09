@@ -4,6 +4,7 @@ export interface TrackedSessionRecord {
   directory?: string;
   isChild: boolean;
   depth: number;
+  hydrated: boolean;
 }
 
 export interface SessionInfoInput {
@@ -36,6 +37,10 @@ export class SessionTracker {
     return this.sessions.has(sessionID);
   }
 
+  needsHydration(sessionID: string): boolean {
+    return !(this.sessions.get(sessionID)?.hydrated ?? false);
+  }
+
   recordSessionInfo(info: SessionInfoInput): TrackedSessionRecord {
     const existing = this.sessions.get(info.id);
     const parentID = info.parentID ?? existing?.parentID;
@@ -52,6 +57,7 @@ export class SessionTracker {
       ...(directory ? { directory } : {}),
       isChild,
       depth,
+      hydrated: true,
     };
     this.setBounded(info.id, record);
     return record;
@@ -66,6 +72,7 @@ export class SessionTracker {
       ...(trimmed ? { directory: trimmed } : existing?.directory ? { directory: existing.directory } : {}),
       isChild: existing?.isChild ?? false,
       depth: existing?.depth ?? 0,
+      hydrated: existing?.hydrated ?? false,
     };
     this.setBounded(sessionID, record);
     return record;
@@ -88,6 +95,7 @@ export class SessionTracker {
       ...(trimmedDir ? { directory: trimmedDir } : {}),
       isChild: true,
       depth: resolvedDepth,
+      hydrated: true,
     };
     this.setBounded(childSessionID, record);
     return record;

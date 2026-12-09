@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgySessionPool } from "../src/acp/pool.ts";
+import { AgySessionBindingStore } from "../src/acp/session-map.ts";
 import { SessionTracker } from "../src/acp/session-tracker.ts";
 import {
   mergeMcpConfig,
@@ -20,6 +21,7 @@ import {
   removeShadowGeminiDir,
 } from "../src/acp/shadow-gemini.ts";
 import {
+  extractLastAssistantText,
   SubagentMcpBridge,
   type BridgeAgentInfo,
   type BridgeHost,
@@ -508,5 +510,93 @@ describe("SessionTracker & AgySessionPool subagent improvements", () => {
     } finally {
       await pool.closeAll();
     }
+  });
+
+  it("requires hydration after early session.moved and deduplicates concurrent pool creation", async () => {
+    const tracker = new SessionTracker();
+    tracker.recordMoved("late-child", "/repo/.worktrees/wt-1");
+    expect(tracker.has("late-child")).toBe(true);
+    expect(tracker.needsHydration("late-child")).toBe(true);
+
+    tracker.recordSessionInfo({
+      id: "late-child",
+      parentID: "parent-1",
+      directory: "/repo/.worktrees/wt-1",
+    });
+    expect(tracker.needsHydration("late-child")).toBe(false);
+    expect(tracker.isChildSession("late-child")).toBe(true);
+    expect(tracker.getDepth("late-child")).toBe(1);
+
+    const backing = new Map<string, string>();
+    let getCalls = 0;
+    let releaseGet!: () => void;
+    const bindingStore = new AgySessionBindingStore({
+      get: async (k) => {
+        getCalls += 1;
+        await new Promise<void>((r) => {
+          releaseGet = r;
+        });
+        return backing.get(k);
+      },
+      set: async (k, v) => {
+        backing.set(k, v);
+      },
+      remove: async (k) => {
+        backing.delete(k);
+      },
+    });
+
+    let launches = 0;
+    const pool = new AgySessionPool({
+      bindingStore,
+      prepareLaunch: () => {
+        launches += 1;
+        return {};
+      },
+    });
+
+    const p1 = pool.runInSession("s-concurrent", "/repo", false, async (client) => {
+      Object.assign(client, { closed: false, child: { exitCode: null, kill: vi.fn() } });
+      return "first";
+    });
+    const p2 = pool.runInSession("s-concurrent", "/repo", false, async () => "second");
+
+    await vi.waitFor(() => {
+      expect(typeof releaseGet).toBe("function");
+    });
+    releaseGet();
+
+    expect(await Promise.all([p1, p2])).toEqual(["first", "second"]);
+    expect(getCalls).toBe(1);
+    expect(launches).toBe(1);
+
+    await bindingStore.set("default", "s-concurrent", "/repo", "agy-1");
+    await bindingStore.removeSession("s-concurrent");
+    expect(backing.size).toBe(0);
+    await pool.closeAll();
+  });
+
+  it("extracts assistant text from both type and role assistant messages and deletes session depths", () => {
+    expect(
+      extractLastAssistantText([
+        { role: "user", content: [{ type: "text", text: "hi" }] },
+        { role: "assistant", content: [{ type: "text", text: "from role" }] },
+      ]),
+    ).toEqual({ text: "from role" });
+
+    const stubHost: BridgeHost = {
+      listAgents: async () => [],
+      createSession: async () => ({ id: "c1" }),
+      getSession: async () => undefined,
+      promptSession: async () => {},
+      waitSession: async () => {},
+      interruptSession: async () => {},
+      readSessionMessages: async () => [],
+    };
+    const bridge = new SubagentMcpBridge({ host: stubHost });
+    bridge.recordSessionDepth("s-del", 2);
+    expect(bridge.getSessionDepth("s-del")).toBe(2);
+    bridge.deleteSession("s-del");
+    expect(bridge.getSessionDepth("s-del")).toBe(0);
   });
 });

@@ -18,7 +18,8 @@ import { AgyAcpClient } from "../src/acp/client.ts";
 import { AgySessionBindingStore } from "../src/acp/session-map.ts";
 import { prepareShadowGeminiDir, stripHindsightHooks } from "../src/acp/shadow-gemini.ts";
 import { buildAgyProviderModels, DEFAULT_AGY_CONTEXT_LIMIT } from "../src/models.ts";
-import { extractPromptPayload, toOpenAIUsage } from "../src/openai-codec.ts";
+import { extractAgyPromptFromV3 } from "../src/aisdk/prompt.ts";
+import { normalizeAgyUsage } from "../src/usage.ts";
 
 const tempDirs: string[] = [];
 
@@ -45,14 +46,16 @@ describe("510K context limit & mid-chat history backfill", () => {
   });
 
   it("extracts priorHistoryText only when prior assistant turns exist and truncates long history", () => {
-    const firstTurn = extractPromptPayload([{ role: "user", content: "hello" }]);
+    const firstTurn = extractAgyPromptFromV3([
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+    ]);
     expect(firstTurn.priorHistoryText).toBeUndefined();
     expect(firstTurn.userBlocks).toEqual([{ type: "text", text: "hello" }]);
 
-    const midSwitch = extractPromptPayload([
-      { role: "user", content: "first question" },
-      { role: "assistant", content: "deepseek answer" },
-      { role: "user", content: "continue with agy" },
+    const midSwitch = extractAgyPromptFromV3([
+      { role: "user", content: [{ type: "text", text: "first question" }] },
+      { role: "assistant", content: [{ type: "text", text: "deepseek answer" }] },
+      { role: "user", content: [{ type: "text", text: "continue with agy" }] },
     ]);
     expect(midSwitch.priorHistoryText).toContain("<prior_conversation_history>");
     expect(midSwitch.priorHistoryText).toContain("[User]\nfirst question");
@@ -60,10 +63,10 @@ describe("510K context limit & mid-chat history backfill", () => {
     expect(midSwitch.userBlocks).toEqual([{ type: "text", text: "continue with agy" }]);
 
     const huge = "x".repeat(60_000);
-    const truncated = extractPromptPayload([
-      { role: "user", content: huge },
-      { role: "assistant", content: "tail-marker" },
-      { role: "user", content: "latest" },
+    const truncated = extractAgyPromptFromV3([
+      { role: "user", content: [{ type: "text", text: huge }] },
+      { role: "assistant", content: [{ type: "text", text: "tail-marker" }] },
+      { role: "user", content: [{ type: "text", text: "latest" }] },
     ]);
     expect(truncated.priorHistoryText).toContain("earlier history truncated");
     expect(truncated.priorHistoryText).toContain("tail-marker");
@@ -194,7 +197,7 @@ describe("AgySessionBindingStore & AgyAcpClient loadSession", () => {
     expect(result.usage?.contextUsedTokens).toBe(95234);
 
     // 验证当 rawInput >= cachedRead 且 totalTokens = input + cachedRead + output 时也能正确按非缓存输入识别并收敛
-    const normalized = toOpenAIUsage({
+    const normalized = normalizeAgyUsage({
       inputTokens: 24099,
       cachedReadTokens: 18695,
       outputTokens: 568,
@@ -202,8 +205,8 @@ describe("AgySessionBindingStore & AgyAcpClient loadSession", () => {
       totalTokens: 43362,
       contextUsedTokens: 22107,
     });
-    expect(normalized?.prompt_tokens).toBe(22107);
-    expect(normalized?.completion_tokens).toBe(568);
+    expect(normalized?.promptTokens).toBe(22107);
+    expect(normalized?.outputTokens).toBe(568);
   });
 });
 

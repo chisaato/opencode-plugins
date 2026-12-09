@@ -27,6 +27,7 @@ export interface AgyAccountStateFile {
 export interface AgyAccountConfigFile {
   storageDir?: string;
   autoDetectExistingToolHomes?: boolean;
+  syncUsageOnActiveSession?: boolean;
   env?: Record<string, string>;
 }
 
@@ -36,7 +37,41 @@ export interface AgyAccountConfigView {
   storageDir: string;
   resolvedStorageDir: string;
   autoDetectExistingToolHomes: boolean;
+  syncUsageOnActiveSession: boolean;
   env: Record<string, string>;
+}
+
+export type AgyQuotaSource = "manual" | "active_session";
+
+export interface AgyQuotaBucket {
+  id: string;
+  name: string;
+  window: string;
+  remainingFraction: number | null;
+  resetTime?: string;
+  description?: string;
+  disabled?: boolean;
+}
+
+export interface AgyQuotaGroup {
+  name: string;
+  description?: string;
+  buckets: AgyQuotaBucket[];
+}
+
+export interface AgyAccountQuotaSnapshot {
+  accountId: string;
+  fetchedAt: number;
+  source: AgyQuotaSource;
+  tier?: string;
+  groups: AgyQuotaGroup[];
+  lastError?: string;
+  lastErrorAt?: number;
+}
+
+export interface ImportAgyTokenInput {
+  tokenJson?: string;
+  sourcePath?: string;
 }
 
 export interface AgyAccountInspection {
@@ -57,6 +92,7 @@ export interface AgyAccountView {
   expiresAt?: number;
   tokenPath: string;
   loginCommand: string;
+  quota?: AgyAccountQuotaSnapshot;
   createdAt: number;
   updatedAt: number;
 }
@@ -73,6 +109,7 @@ export interface ResolvedAgyAccount {
 export interface CreateAgyAccountInput {
   label: string;
   home?: string;
+  tokenImport?: ImportAgyTokenInput;
 }
 
 export interface UpdateAgyAccountInput {

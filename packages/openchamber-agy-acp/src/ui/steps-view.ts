@@ -68,9 +68,42 @@ const STEPS_VIEW_CSS = `
 }
 
 .agy-steps-root[data-compact="true"] .agy-steps-detail {
+  gap: 6px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.agy-steps-compact-progress {
+  display: flex;
+  align-items: center;
   gap: 8px;
-  padding: 8px 10px;
-  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 2px));
+  min-width: 0;
+}
+
+.agy-steps-compact-bar {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.agy-steps-compact-count {
+  flex-shrink: 0;
+  font-size: var(--agy-type-meta);
+  line-height: 1.3;
+  color: var(--oc-muted, var(--surface-muted-foreground, #71717a));
+}
+
+.agy-steps-compact-count[data-tone="primary"] {
+  color: var(--oc-primary-text, var(--primary-text, var(--oc-primary, var(--primary, #3b82f6))));
+}
+
+.agy-steps-compact-count[data-tone="success"] {
+  color: var(--oc-success-text, var(--success-text, var(--oc-success, var(--status-success, #16a34a))));
+}
+
+.agy-steps-compact-count[data-tone="error"] {
+  color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, #dc2626))));
 }
 
 .agy-steps-detail-head {
@@ -124,7 +157,7 @@ const STEPS_VIEW_CSS = `
 }
 
 .agy-steps-root[data-compact="true"] .agy-steps-list {
-  gap: 4px;
+  gap: 2px;
 }
 
 .agy-step-item {
@@ -139,20 +172,27 @@ const STEPS_VIEW_CSS = `
 
 .agy-steps-root[data-compact="true"] .agy-step-item {
   gap: 6px;
-  padding: 5px 8px;
+  padding: 2px 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
 }
 
-.agy-step-item[data-status="in_progress"] {
+.agy-steps-root[data-compact="false"] .agy-step-item[data-status="in_progress"] {
   border-color: color-mix(in srgb, var(--oc-primary-text, var(--primary-text, var(--oc-primary, var(--primary, #3b82f6)))) 75%, transparent);
   border-left-width: 3px;
   border-left-color: var(--oc-primary-text, var(--primary-text, var(--oc-primary, var(--primary, #3b82f6))));
   background: color-mix(in srgb, var(--oc-primary, var(--primary, #3b82f6)) 8%, transparent);
 }
 
-.agy-step-item[data-status="failed"] {
+.agy-steps-root[data-compact="false"] .agy-step-item[data-status="failed"] {
   border-color: color-mix(in srgb, var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, #dc2626)))) 70%, transparent);
   border-left-width: 3px;
   border-left-color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, #dc2626))));
+}
+
+.agy-steps-root[data-compact="true"] .agy-step-item[data-status="failed"] .agy-step-title {
+  color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, #dc2626))));
 }
 
 .agy-step-icon {
@@ -254,7 +294,20 @@ const STEPS_VIEW_CSS = `
   line-height: 1.45;
 }
 
+.agy-steps-root[data-compact="true"] .agy-steps-history {
+  padding-top: 6px;
+}
+
+.agy-steps-root[data-compact="true"] .agy-steps-history-list {
+  gap: 4px;
+  margin-top: 6px;
+}
+
 .agy-steps-root[data-compact="true"] .agy-steps-rev {
+  padding: 2px 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
   font-size: var(--agy-type-micro);
 }
 
@@ -334,6 +387,8 @@ export function mountStepsView(
   let hostSession: SessionSnapshot | null = null;
   let currentRecord: AgySessionStepsRecord | null = null;
   let busy = false;
+  let refreshPending = false;
+  let requestSeq = 0;
   let lastError: FormattedError | null = null;
   let historyExpanded = false;
   let disposed = false;
@@ -411,7 +466,7 @@ export function mountStepsView(
     titleEl.textContent = step.title;
 
     bodyEl.append(titleEl);
-    if (!compact || step.status === "in_progress" || step.status === "failed") {
+    if (!compact) {
       const badgeWrap = document.createElement("span");
       dynamicHandles.push(mountBadge(badgeWrap, { label: meta.label, tone: meta.tone }));
       bodyEl.append(badgeWrap);
@@ -448,20 +503,41 @@ export function mountStepsView(
     const detailEl = document.createElement("div");
     detailEl.className = "agy-steps-detail";
 
-    const headEl = document.createElement("div");
-    headEl.className = "agy-steps-detail-head";
-    const headInfo = document.createElement("div");
-    headInfo.style.minWidth = "0";
+    const percent =
+      record.counts.total > 0
+        ? Math.round((record.counts.done / record.counts.total) * 100)
+        : 0;
+    const tone = pickProgressTone(record);
 
-    const titleEl = document.createElement("h2");
-    titleEl.className = "agy-steps-detail-title";
-    const dirName = baseDirName(record.directory);
-    titleEl.textContent = compact
-      ? record.summary || "当前步骤"
-      : hostSession?.title || dirName || record.sessionId;
-    headInfo.append(titleEl);
+    if (compact) {
+      const compactProgressRow = document.createElement("div");
+      compactProgressRow.className = "agy-steps-compact-progress";
+      const barWrap = document.createElement("div");
+      barWrap.className = "agy-steps-compact-bar";
+      dynamicHandles.push(
+        mountProgress(barWrap, {
+          value: percent,
+          tone,
+        }),
+      );
+      const countEl = document.createElement("span");
+      countEl.className = "agy-steps-compact-count agy-mono";
+      countEl.dataset.tone = tone;
+      countEl.textContent = `${record.counts.done}/${record.counts.total}`;
+      compactProgressRow.append(barWrap, countEl);
+      detailEl.append(compactProgressRow);
+    } else {
+      const headEl = document.createElement("div");
+      headEl.className = "agy-steps-detail-head";
+      const headInfo = document.createElement("div");
+      headInfo.style.minWidth = "0";
 
-    if (!compact) {
+      const titleEl = document.createElement("h2");
+      titleEl.className = "agy-steps-detail-title";
+      const dirName = baseDirName(record.directory);
+      titleEl.textContent = hostSession?.title || dirName || record.sessionId;
+      headInfo.append(titleEl);
+
       const metaEl = document.createElement("div");
       metaEl.className = "agy-steps-detail-meta agy-mono";
       metaEl.textContent = [
@@ -473,38 +549,32 @@ export function mountStepsView(
         .filter(Boolean)
         .join(" · ");
       headInfo.append(metaEl);
+
+      const headActions = document.createElement("div");
+      headActions.style.display = "flex";
+      headActions.style.alignItems = "center";
+      headActions.style.gap = "6px";
+      const ratioWrap = document.createElement("span");
+      dynamicHandles.push(
+        mountBadge(ratioWrap, {
+          label: `${record.counts.done}/${record.counts.total}`,
+          tone,
+        }),
+      );
+      headActions.append(ratioWrap);
+      headEl.append(headInfo, headActions);
+
+      const progressWrap = document.createElement("div");
+      dynamicHandles.push(
+        mountProgress(progressWrap, {
+          value: percent,
+          tone,
+          label: `${record.counts.done}/${record.counts.total} 已完成 (${percent}%)`,
+        }),
+      );
+
+      detailEl.append(headEl, progressWrap);
     }
-
-    const headActions = document.createElement("div");
-    headActions.style.display = "flex";
-    headActions.style.alignItems = "center";
-    headActions.style.gap = "6px";
-    const ratioWrap = document.createElement("span");
-    dynamicHandles.push(
-      mountBadge(ratioWrap, {
-        label: `${record.counts.done}/${record.counts.total}`,
-        tone: pickProgressTone(record),
-      }),
-    );
-    headActions.append(ratioWrap);
-    headEl.append(headInfo, headActions);
-
-    const progressWrap = document.createElement("div");
-    const percent =
-      record.counts.total > 0
-        ? Math.round((record.counts.done / record.counts.total) * 100)
-        : 0;
-    dynamicHandles.push(
-      mountProgress(progressWrap, {
-        value: percent,
-        tone: pickProgressTone(record),
-        label: compact
-          ? undefined
-          : `${record.counts.done}/${record.counts.total} 已完成 (${percent}%)`,
-      }),
-    );
-
-    detailEl.append(headEl, progressWrap);
 
     if (!compact) {
       const countsEl = document.createElement("div");
@@ -607,9 +677,15 @@ export function mountStepsView(
   }
 
   async function refresh(): Promise<void> {
-    if (disposed || busy) return;
+    if (disposed) return;
+    if (busy) {
+      refreshPending = true;
+      return;
+    }
     const sid = hostSession?.id ?? null;
     if (!sid) {
+      refreshPending = false;
+      requestSeq += 1;
       if (currentRecord !== null || lastError !== null) {
         currentRecord = null;
         lastError = null;
@@ -617,21 +693,27 @@ export function mountStepsView(
       }
       return;
     }
+    const seq = ++requestSeq;
+    refreshPending = false;
     busy = true;
     lastError = null;
     render();
     try {
       const res = await client.getSessionSteps(sid);
-      if (disposed || hostSession?.id !== sid) return;
+      if (disposed || seq !== requestSeq || hostSession?.id !== sid) return;
       currentRecord = res.session;
     } catch (err) {
-      if (!disposed && (!compact || !currentRecord)) {
+      if (!disposed && seq === requestSeq && hostSession?.id === sid && (!compact || !currentRecord)) {
         lastError = formatClientError(err);
       }
     } finally {
       if (!disposed) {
         busy = false;
         render();
+        if (refreshPending) {
+          refreshPending = false;
+          void refresh();
+        }
       }
     }
   }

@@ -11,6 +11,8 @@ import {
   type Agent,
   type Client,
   type ContentBlock,
+  type CreateElicitationRequest,
+  type CreateElicitationResponse,
   type InitializeResponse,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
@@ -26,6 +28,7 @@ import {
 import { RELAYED_SUBAGENT_TOOL_CALL_RE } from "../constants.ts";
 import { log } from "../log.ts";
 import {
+  extractAccountTier,
   extractExecutorError,
   findConfigOption,
   flattenSelectOptions,
@@ -39,6 +42,10 @@ import {
 } from "./protocol.ts";
 
 export type { AgyPromptCallbacks, AgyToolCallEvent, AgyTurnUsage, DiscoveredAgyModel };
+
+export type AgyElicitationHandler = (
+  params: CreateElicitationRequest,
+) => Promise<CreateElicitationResponse>;
 
 export interface AgyAcpClientOptions {
   command?: string;
@@ -58,7 +65,9 @@ export class AgyAcpClient {
   private currentModel: string | null = null;
   private currentThoughtLevel: string | null = null;
   private defaultThoughtLevel: string | null = null;
+  private accountTier: string | null = null;
   private activeCallbacks: AgyPromptCallbacks | null = null;
+  private elicitationHandler: AgyElicitationHandler | null = null;
   private latestContextUsed: number | null = null;
   private stderrTail = "";
   private closed = false;
@@ -87,6 +96,26 @@ export class AgyAcpClient {
 
   get isAlive(): boolean {
     return !this.closed && this.child !== null && this.child.exitCode === null;
+  }
+
+  get tier(): string | null {
+    return this.accountTier;
+  }
+
+  setElicitationHandler(handler: AgyElicitationHandler | null): void {
+    this.elicitationHandler = handler;
+  }
+
+  private async handleElicitation(
+    params: CreateElicitationRequest,
+  ): Promise<CreateElicitationResponse> {
+    if (!this.elicitationHandler) return { action: "decline" };
+    try {
+      return await this.elicitationHandler(params);
+    } catch (err) {
+      log.debug("[opencode-agy-acp] elicitation handler failed", err);
+      return { action: "cancel" };
+    }
   }
 
   async start(): Promise<InitializeResponse> {
@@ -137,6 +166,9 @@ export class AgyAcpClient {
       requestPermission: async (
         params: RequestPermissionRequest,
       ): Promise<RequestPermissionResponse> => this.handlePermission(params),
+      createElicitation: async (
+        params: CreateElicitationRequest,
+      ): Promise<CreateElicitationResponse> => this.handleElicitation(params),
       sessionUpdate: async (params: SessionNotification): Promise<void> => {
         this.handleSessionUpdate(params.update);
       },
@@ -145,7 +177,7 @@ export class AgyAcpClient {
     this.connection = new ClientSideConnection((_agent: Agent) => clientImpl, stream);
     this.initResponse = await this.connection.initialize({
       protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: {},
+      clientCapabilities: { elicitation: { form: {} } },
       clientInfo: { name: "opencode-agy-acp", version: "0.1.0" },
     });
     return this.initResponse;
@@ -291,6 +323,7 @@ export class AgyAcpClient {
         this.currentModel = readSelectCurrentValue(this.currentConfigOptions, "model");
         this.currentThoughtLevel = readSelectCurrentValue(this.currentConfigOptions, "thought_level");
         this.defaultThoughtLevel = this.currentThoughtLevel;
+        this.accountTier = extractAccountTier((loaded as { _meta?: unknown })._meta) ?? this.accountTier;
         log.debug("[opencode-agy-acp] resumed ACP session via loadSession:", this.persistedSessionId);
         return { sessionId: this.persistedSessionId, isFreshSession: false };
       } catch (err) {
@@ -326,6 +359,7 @@ export class AgyAcpClient {
     this.currentModel = readSelectCurrentValue(this.currentConfigOptions, "model");
     this.currentThoughtLevel = readSelectCurrentValue(this.currentConfigOptions, "thought_level");
     this.defaultThoughtLevel = this.currentThoughtLevel;
+    this.accountTier = extractAccountTier((created as { _meta?: unknown })._meta) ?? this.accountTier;
     await Promise.resolve(this.onSessionCreated?.(created.sessionId)).catch((err) => {
       log.debug("[opencode-agy-acp] onSessionCreated callback failed", err);
     });
@@ -374,10 +408,12 @@ export class AgyAcpClient {
       systemPrompt?: string;
       priorHistoryText?: string;
       callbacks: AgyPromptCallbacks;
+      abortSignal?: AbortSignal;
     },
   ): Promise<{ stopReason: string; usage?: AgyTurnUsage }> {
     const { sessionId, isFreshSession } = await this.ensureSession(options.systemPrompt);
     await this.configureModel(options.modelId, options.thoughtLevel);
+    options.abortSignal?.throwIfAborted();
 
     // 仅在新建/重开 AGY 会话且 OpenCode 侧已有前置历史（如中途切模型）时补齐一次上下文
     const promptBlocks: ContentBlock[] =
@@ -435,6 +471,18 @@ export class AgyAcpClient {
     } finally {
       this.activeCallbacks = null;
     }
+  }
+
+  /**
+   * Send another prompt on the live ACP session without cancelling the turn in progress.
+   * AGY supports steering a running turn by accepting a second `session/prompt`.
+   */
+  async steerPrompt(blocks: ContentBlock[]): Promise<void> {
+    const sessionId = this.activeSessionId;
+    if (!sessionId || !this.isAlive) {
+      throw new Error("AGY ACP session is not active");
+    }
+    await this.requireConnection().prompt({ sessionId, prompt: blocks });
   }
 
   async cancel(): Promise<void> {

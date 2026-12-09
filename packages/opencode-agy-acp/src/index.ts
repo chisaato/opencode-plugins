@@ -1,8 +1,16 @@
 import type { Credential, Plugin, Provider } from "@opencode/plugin";
 import {
+  AgyCredentialSync,
+  AgyOidcSessionManager,
   createDefaultAccountStore,
   DEFAULT_ACCOUNT_ID,
+  formatAgyCredentialLabel,
+  maybeRefreshActiveAccountQuota,
+  readAgyCredentialAccountId,
+  watchAgyAccountStoreFile,
   type AgyAccountStore,
+  type AgyCredentialActivateLike,
+  type AgyIntegrationSyncClientLike,
   type ResolvedAgyAccount,
 } from "./accounts/index.ts";
 import { buildBillionContextLaunchConfig } from "./acp/billion-context.ts";
@@ -13,7 +21,9 @@ import {
   type AgyLaunchOverrides,
 } from "./acp/pool.ts";
 import { AgySessionBindingStore } from "./acp/session-map.ts";
+import { QuestionToolBridge } from "./acp/question-bridge.ts";
 import { SessionTracker } from "./acp/session-tracker.ts";
+import { dispatchSteer, maskDeliveredSteers, STEER_METADATA, type SteerDelivery } from "./acp/steer.ts";
 import {
   prepareShadowGeminiDir,
   removeShadowGeminiDir,
@@ -59,25 +69,6 @@ function buildProviderInfo(): ProviderInfo {
   } as unknown as ProviderInfo;
 }
 
-function readCredentialAccountId(credential: unknown): string | undefined {
-  if (!credential || typeof credential !== "object") return undefined;
-  const record = credential as {
-    metadata?: { accountId?: unknown };
-    access?: unknown;
-  };
-  if (typeof record.metadata?.accountId === "string" && record.metadata.accountId.trim()) {
-    return record.metadata.accountId.trim();
-  }
-  if (
-    typeof record.access === "string" &&
-    record.access.trim() &&
-    record.access !== "agy-cli"
-  ) {
-    return record.access.trim();
-  }
-  return undefined;
-}
-
 function resolveOrCreateAccountFromForm(
   store: AgyAccountStore,
   accountInput: string,
@@ -99,6 +90,7 @@ interface PluginOptionsInput {
   debug?: unknown;
   storageDir?: unknown;
   autoDetectExistingToolHomes?: unknown;
+  syncUsageOnActiveSession?: unknown;
   env?: unknown;
   billionContext?: unknown;
   disableAgyHindsight?: unknown;
@@ -130,6 +122,10 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       autoDetectExistingToolHomes:
         typeof opts.autoDetectExistingToolHomes === "boolean"
           ? opts.autoDetectExistingToolHomes
+          : undefined,
+      syncUsageOnActiveSession:
+        typeof opts.syncUsageOnActiveSession === "boolean"
+          ? opts.syncUsageOnActiveSession
           : undefined,
       customEnv: sanitizeCustomEnvOption(opts.env),
     });
@@ -220,6 +216,7 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       }
     }
 
+    let launchSeq = 0;
     const prepareLaunch = (
       account?: ResolvedAgyAccount,
       launchCtx?: AgyLaunchContext,
@@ -227,7 +224,8 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       const target = account ?? accountStore.getActiveAccount();
       const extraArgs: string[] = [];
       const extraEnv: Record<string, string> = {};
-      let cleanup: (() => void) | undefined;
+      const launchId = ++launchSeq;
+      let shadowGemini: string | undefined;
 
       if (subagentBridge && launchCtx && !launchCtx.isolated) {
         const depth = Math.max(
@@ -240,27 +238,27 @@ export const AgyAcpPlugin: Plugin.Plugin = {
           depth,
         });
         if (mcpServer) {
-          const scopeKey = `bridge:${launchCtx.sessionKey ?? "ephemeral"}:${launchCtx.cwd}:${depth}:${process.pid}`;
-          const shadowGemini = prepareShadowGeminiDir(target.home, {
+          const scopeKey = `bridge:${launchCtx.sessionKey ?? "ephemeral"}:${launchCtx.cwd}:${depth}:${process.pid}:${launchId}`;
+          shadowGemini = prepareShadowGeminiDir(target.home, {
             enabled: disableAgyHindsight,
             mcpServers: { [subagentBridge.serverName]: mcpServer },
             scopeKey,
           });
-          if (shadowGemini) {
-            extraArgs.push("--gemini-dir", shadowGemini);
-            cleanup = () => removeShadowGeminiDir(shadowGemini);
-          }
         }
       }
 
-      if (extraArgs.length === 0) {
-        const shadowGemini = prepareShadowGeminiDir(target.home, {
+      if (!shadowGemini) {
+        const scopeKey = `plain:${launchCtx?.sessionKey ?? "probe"}:${launchCtx?.cwd ?? directory}:${process.pid}:${launchId}`;
+        shadowGemini = prepareShadowGeminiDir(target.home, {
           enabled: disableAgyHindsight,
+          scopeKey,
         });
-        if (shadowGemini) {
-          extraArgs.push("--gemini-dir", shadowGemini);
-        }
       }
+
+      if (shadowGemini) {
+        extraArgs.push("--gemini-dir", shadowGemini);
+      }
+      const cleanup = shadowGemini ? () => removeShadowGeminiDir(shadowGemini) : undefined;
 
       const bc = buildBillionContextLaunchConfig(target.env, { billionContext: billionContextOpt });
       if (bc.extraArgs) extraArgs.push(...bc.extraArgs);
@@ -277,33 +275,53 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       bindingStore,
       prepareLaunch,
     });
+    const questionBridge = new QuestionToolBridge();
+    const steerDeliveries = new Map<string, SteerDelivery>();
 
-    const refreshCatalog = async (account: ResolvedAgyAccount): Promise<void> => {
-      const check = await detectAgyCli();
-      if (!check.installed || !check.versionOk) {
-        log.warn("[opencode-agy-acp]", check.diagnostic);
-        return;
-      }
-      const launch = prepareLaunch(account);
-      const probe = new AgyAcpClient(directory, {
-        account,
-        extraArgs: launch.extraArgs,
-        extraEnv: launch.extraEnv,
-      });
-      try {
-        const catalog = await probe.discoverCatalog();
-        if (setDiscoveredAgyModels(catalog.models)) {
-          await ctx.provider.reload();
+    let catalogRefreshGen = 0;
+    let catalogRefreshChain: Promise<void> = Promise.resolve();
+    const refreshCatalog = (account: ResolvedAgyAccount): Promise<void> => {
+      const gen = ++catalogRefreshGen;
+      const run = async () => {
+        if (gen !== catalogRefreshGen) return;
+        const check = await detectAgyCli();
+        if (gen !== catalogRefreshGen) return;
+        if (!check.installed || !check.versionOk) {
+          log.warn("[opencode-agy-acp]", check.diagnostic);
+          return;
         }
-      } catch (err) {
-        log.debug(
-          "[opencode-agy-acp] catalog discovery skipped/failed:",
-          err instanceof Error ? err.message : err,
-        );
-      } finally {
-        await probe.close();
-        launch.cleanup?.();
-      }
+        const launch = prepareLaunch(account);
+        const probe = new AgyAcpClient(directory, {
+          account,
+          extraArgs: launch.extraArgs,
+          extraEnv: launch.extraEnv,
+        });
+        try {
+          const catalog = await probe.discoverCatalog();
+          if (gen !== catalogRefreshGen) return;
+          if (probe.tier) {
+            try {
+              accountStore.recordQuotaTier(account.id, probe.tier);
+            } catch {
+              // ignore tier cache errors
+            }
+          }
+          if (setDiscoveredAgyModels(catalog.models)) {
+            await ctx.provider.reload();
+          }
+        } catch (err) {
+          log.debug(
+            "[opencode-agy-acp] catalog discovery skipped/failed:",
+            err instanceof Error ? err.message : err,
+          );
+        } finally {
+          await probe.close();
+          launch.cleanup?.();
+        }
+      };
+      const next = catalogRefreshChain.then(run, run);
+      catalogRefreshChain = next.catch(() => {});
+      return next;
     };
 
     await ctx.provider.transform((providers) => {
@@ -324,6 +342,19 @@ export const AgyAcpPlugin: Plugin.Plugin = {
               accountStore,
               defaultDirectory: directory,
               stepsStore,
+              questionBridge,
+              onActiveTurnCompleted: ({ account, tier, isolated }) => {
+                if (tier) {
+                  try {
+                    accountStore.recordQuotaTier(account.id, tier);
+                  } catch {
+                    // ignore tier cache errors
+                  }
+                }
+                if (!isolated && accountStore.getConfig().syncUsageOnActiveSession) {
+                  void maybeRefreshActiveAccountQuota(accountStore, account.id);
+                }
+              },
             }),
         };
       },
@@ -334,7 +365,7 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       "model.request",
       async (request) => {
         const activeAccount = accountStore.getActiveAccount();
-        if (request.sessionID && !sessionTracker.has(request.sessionID)) {
+        if (request.sessionID && sessionTracker.needsHydration(request.sessionID)) {
           const info = await ctx.session
             .get({ sessionID: request.sessionID })
             .catch(() => undefined);
@@ -364,6 +395,39 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       { providerID: PROVIDER_ID },
     );
 
+    // 运行中再次输入时，直接通过 ACP 向 agy 发送 steer prompt，避免排队到下一轮
+    await ctx.session.hook("prompt", async (event) => {
+      if (event.delivery !== "steer" || !event.sessionID) return;
+      const text = event.prompt.text ?? "";
+      // File resolution belongs to core. Leave attachments queued rather than
+      // sending only their accompanying text and losing the file content.
+      if (event.prompt.files?.length) return;
+      if (!text) return;
+      const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
+      if (session?.model?.providerID !== PROVIDER_ID) return;
+      const id = `${event.sessionID}:${event.messageID}`;
+      if (steerDeliveries.has(id)) return;
+      const resolvedDir = sessionTracker.getDirectory(event.sessionID) ?? directory;
+      const account = accountStore.getActiveAccount();
+      log.debug("[opencode-agy-acp] steering running turn", {
+        sessionID: event.sessionID,
+        length: text.length,
+      });
+      dispatchSteer(id, steerDeliveries,
+        () => { event.metadata = { ...event.metadata, [STEER_METADATA]: id }; },
+        () => {
+          const result = pool.steerInSession(event.sessionID, resolvedDir, account,
+            (client) => client.steerPrompt([{ type: "text", text }]));
+          return result.handled ? result.result : undefined;
+        },
+        (error) => log.warn("[opencode-agy-acp] steer failed; input remains queued", error),
+      );
+    });
+    await ctx.session.hook("context", (event) => {
+      if (event.model.providerID !== PROVIDER_ID) return;
+      event.messages = maskDeliveredSteers(event.messages, steerDeliveries);
+    });
+
     // 切换非 AGY 模型或运行辅助模型（title/compaction/generate）时，转写 AGY 托管工具记录避免协议下发报错
     for (const hookName of ["context", "compaction", "title", "generate"] as const) {
       await ctx.session.hook(hookName, (event) => {
@@ -374,20 +438,45 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       });
     }
 
+    let knownAccountIds = new Set(accountStore.listAccounts().map((a) => a.id));
+    const closeRemovedAccountPools = async () => {
+      const currentIds = new Set(accountStore.listAccounts().map((a) => a.id));
+      const removed = [...knownAccountIds].filter((id) => !currentIds.has(id));
+      knownAccountIds = currentIds;
+      await Promise.all(removed.map((id) => pool.closeAccount(id)));
+    };
+
+    const credentialSync = new AgyCredentialSync({
+      store: accountStore,
+      integration: ctx.integration as unknown as AgyIntegrationSyncClientLike,
+      credential: ctx.credential as unknown as AgyCredentialActivateLike,
+      integrationId: PROVIDER_ID,
+      authMethodId: AUTH_METHOD_ID,
+      directory,
+      onActiveAccountChanged: (account) => {
+        void refreshCatalog(account);
+      },
+      onAccountsRemoved: async (ids) => {
+        for (const id of ids) knownAccountIds.delete(id);
+        await Promise.all(ids.map((id) => pool.closeAccount(id)));
+      },
+      logger: log,
+    });
+    const oidcManager = new AgyOidcSessionManager();
+
     await ctx.integration.transform((integrations) => {
       integrations.method.update({
         integrationID: PROVIDER_ID,
         method: {
           id: AUTH_METHOD_ID,
-          label: "Antigravity CLI (Local / Isolated Account)",
+          label: "Antigravity CLI (Google OIDC)",
           type: "oauth",
           form: [
             {
               key: "account",
               type: "string",
-              title: "账号标识或名称（Account ID / Label）",
-              description:
-                "填 default 使用系统默认 agy 登录态；填入自定义名称（如 work、personal）将读取或新建对应的隔离 HOME 账号。",
+              title: "账号标识",
+              description: "default 为系统默认，自定义名称将使用隔离 HOME。",
               placeholder: "default",
               default: "default",
               required: true,
@@ -395,50 +484,128 @@ export const AgyAcpPlugin: Plugin.Plugin = {
             {
               key: "home",
               type: "string",
-              title: "自定义隔离 HOME 目录（可选）",
-              description:
-                "留空将自动放在 ~/.local/state/opencode-agy-acp/accounts/<id>；仅在新建自定义路径账号时生效。",
+              title: "隔离 HOME（可选）",
+              description: "留空默认放在 accounts/<id>，仅新建时生效。",
               placeholder: "/path/to/isolated-home",
+            },
+            {
+              key: "loginMode",
+              type: "string",
+              title: "授权方式",
+              default: "auto",
+              options: [
+                {
+                  value: "auto",
+                  label: "自动（未登录时 OIDC）",
+                  description: "已登录直接绑定，否则发起 OIDC",
+                },
+                {
+                  value: "oidc",
+                  label: "浏览器 OIDC 登录",
+                  description: "强制重新授权",
+                },
+                {
+                  value: "bind",
+                  label: "仅绑定本地凭证",
+                  description: "跳过浏览器，仅生成登录命令",
+                },
+              ],
             },
           ],
         },
         label: (credential) => {
-          const meta = credential.metadata as { label?: unknown; accountId?: unknown } | undefined;
-          if (typeof meta?.label === "string" && meta.label.trim()) return meta.label.trim();
+          const meta = credential.metadata as
+            | { label?: unknown; accountId?: unknown; email?: unknown }
+            | undefined;
+          if (typeof meta?.label === "string" && meta.label.trim()) {
+            return formatAgyCredentialLabel({
+              label: meta.label,
+              email: typeof meta.email === "string" ? meta.email : undefined,
+            });
+          }
           if (typeof meta?.accountId === "string" && meta.accountId.trim()) return meta.accountId;
           return credential.access === "agy-cli" ? "System Default" : credential.access;
         },
         async authorize(answer) {
-          const check = await detectAgyCli();
-          if (!check.installed || !check.versionOk) {
-            throw new Error(check.diagnostic);
-          }
           const accountInput = typeof answer.account === "string" ? answer.account : "";
           const homeInput = typeof answer.home === "string" ? answer.home : undefined;
+          const loginMode = typeof answer.loginMode === "string" ? answer.loginMode : "auto";
+          const isSync = credentialSync.isSyncCreating(accountInput.trim() || DEFAULT_ACCOUNT_ID);
+          if (!isSync) {
+            const check = await detectAgyCli();
+            if (!check.installed || !check.versionOk) {
+              throw new Error(check.diagnostic);
+            }
+          }
           const resolved = resolveOrCreateAccountFromForm(accountStore, accountInput, homeInput);
-          accountStore.setActiveAccount(resolved.id);
+          const accountView = accountStore
+            .listAccounts()
+            .find((item) => item.id === resolved.id);
+          const alreadySignedIn =
+            accountView?.status === "signed_in" || accountView?.status === "system_keyring";
+          const shouldRunOidc =
+            !isSync && (loginMode === "oidc" || (loginMode !== "bind" && !alreadySignedIn));
 
+          if (!shouldRunOidc) {
+            if (!isSync) {
+              accountStore.setActiveAccount(resolved.id);
+            }
+            return {
+              url: "https://antigravity.google/docs/getting-started?tab=cli",
+              mode: "auto",
+              instructions: [
+                `已绑定账号 "${resolved.label}" (${resolved.id})。`,
+                `隔离 HOME: ${resolved.home}`,
+                "若后续需要重新登录，可在终端执行：",
+                resolved.loginCommand,
+              ].join("\n"),
+              callback: Promise.resolve({
+                type: "oauth" as const,
+                methodID: AUTH_METHOD_ID as Credential.OAuth["methodID"],
+                refresh: resolved.id,
+                access: resolved.id,
+                expires: accountView?.expiresAt ?? 0,
+                metadata: {
+                  accountId: resolved.id,
+                  label: resolved.label,
+                  home: resolved.home,
+                  ...(accountView?.email ? { email: accountView.email } : {}),
+                },
+              }),
+            };
+          }
+
+          const oidc = await oidcManager.start(accountStore, resolved.id);
           return {
-            url: "https://antigravity.google/docs/getting-started?tab=cli",
-            mode: "auto",
+            url: oidc.authUrl,
+            mode: "code" as const,
             instructions: [
-              `已绑定并切换到账号 "${resolved.label}" (${resolved.id})。`,
-              `隔离 HOME: ${resolved.home}`,
-              "若该账号尚未登录，请直接在终端手动执行以下命令（插件不会自动弹框）：",
-              resolved.loginCommand,
+              `正在为账号 "${resolved.label}" (${resolved.id}) 进行 Google OIDC 登录。`,
+              "请在浏览器中打开上方链接完成授权，然后将最终跳转页面的完整 URL（或 authorization code）粘贴到下方：",
             ].join("\n"),
-            callback: Promise.resolve({
-              type: "oauth" as const,
-              methodID: AUTH_METHOD_ID as Credential.OAuth["methodID"],
-              refresh: resolved.id,
-              access: resolved.id,
-              expires: 0,
-              metadata: {
-                accountId: resolved.id,
-                label: resolved.label,
-                home: resolved.home,
-              },
-            }),
+            callback: async (codeOrUrl: string) => {
+              const { account } = await oidcManager.complete(
+                accountStore,
+                resolved.id,
+                oidc.sessionId,
+                codeOrUrl,
+              );
+              accountStore.setActiveAccount(resolved.id);
+              void refreshCatalog(accountStore.getActiveAccount());
+              return {
+                type: "oauth" as const,
+                methodID: AUTH_METHOD_ID as Credential.OAuth["methodID"],
+                refresh: resolved.id,
+                access: resolved.id,
+                expires: account.expiresAt ?? 0,
+                metadata: {
+                  accountId: resolved.id,
+                  label: resolved.label,
+                  home: resolved.home,
+                  ...(account.email ? { email: account.email } : {}),
+                },
+              };
+            },
           };
         },
       });
@@ -452,9 +619,18 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       onAccountChanged: async () => {
         void refreshCatalog(accountStore.getActiveAccount());
       },
+      onAccountsMutated: async () => {
+        await closeRemovedAccountPools();
+        await credentialSync.syncFromStore({ forceRecreateDefault: true });
+      },
     });
 
-    // 后台使用当前激活账号探测真实模型目录（不阻塞插件加载，未登录时不刷屏报错）
+    // 后台同步 accounts.json 到 OpenCode 原生凭证，并使用当前激活账号探测真实模型目录
+    void credentialSync.syncFromStore({ forceRecreateDefault: true });
+    const stopAccountWatch = watchAgyAccountStoreFile(accountStore.stateFilePath, () => {
+      void closeRemovedAccountPools();
+      void credentialSync.syncFromStore();
+    });
     void refreshCatalog(accountStore.getActiveAccount());
 
     const abortController = new AbortController();
@@ -488,12 +664,17 @@ export const AgyAcpPlugin: Plugin.Plugin = {
             continue;
           }
           if (e.type === "session.deleted" && e.data?.sessionID) {
+            for (const id of steerDeliveries.keys()) {
+              if (id.startsWith(`${e.data.sessionID}:`)) steerDeliveries.delete(id);
+            }
             sessionTracker.deleteSession(e.data.sessionID);
+            subagentBridge?.deleteSession(e.data.sessionID);
             try {
               stepsStore.deleteSession(e.data.sessionID);
             } catch {
               // ignore steps cleanup errors
             }
+            await bindingStore.removeSession(e.data.sessionID);
             await pool.closeSession(e.data.sessionID);
             continue;
           }
@@ -502,23 +683,46 @@ export const AgyAcpPlugin: Plugin.Plugin = {
               e.type === "session.execution.failed") &&
             e.data?.sessionID
           ) {
+            questionBridge.cancelSession(e.data.sessionID);
             await pool.cancelSession(e.data.sessionID);
             await subagentBridge?.interruptChildren(e.data.sessionID);
             continue;
           }
+          if (e.type === "permission.asked") {
+            questionBridge.onPermissionAsked(e.data);
+            continue;
+          }
+          if (e.type === "permission.replied") {
+            questionBridge.onPermissionReplied(e.data);
+            continue;
+          }
+          if (e.type === "session.tool.success") {
+            questionBridge.onToolSuccess(e.data);
+            continue;
+          }
+          if (e.type === "form.created") {
+            questionBridge.onFormCreated(e.data);
+            continue;
+          }
+          if (e.type === "form.cancelled") {
+            questionBridge.onFormCancelled(e.data);
+            continue;
+          }
+          if (e.type === "session.tool.failed") {
+            questionBridge.onToolFailed(e.data);
+            continue;
+          }
+          if (e.type === "credential.updated") {
+            await credentialSync.handleCredentialUpdated();
+            continue;
+          }
           if (e.type === "credential.switched" && e.data?.integrationID === PROVIDER_ID) {
             const conn = await ctx.integration.connection.active(PROVIDER_ID).catch(() => undefined);
-            if (!conn) continue;
-            const cred = await ctx.integration.connection.resolve(conn).catch(() => undefined);
-            const accountId = readCredentialAccountId(cred);
-            if (!accountId) continue;
-            try {
-              accountStore.setActiveAccount(accountId);
-              log.debug("[opencode-agy-acp] synced active account from OpenCode credential:", accountId);
-              void refreshCatalog(accountStore.getActiveAccount());
-            } catch (err) {
-              log.debug("[opencode-agy-acp] credential account sync skipped:", err);
-            }
+            const cred = conn
+              ? await ctx.integration.connection.resolve(conn).catch(() => undefined)
+              : undefined;
+            const fallbackAccountId = readAgyCredentialAccountId(cred);
+            await credentialSync.handleCredentialSwitched(e.data.credentialID, fallbackAccountId);
           }
         }
       } catch (err) {
@@ -529,7 +733,12 @@ export const AgyAcpPlugin: Plugin.Plugin = {
     })();
 
     return async () => {
+      catalogRefreshGen += 1;
+      steerDeliveries.clear();
       abortController.abort();
+      stopAccountWatch();
+      oidcManager.disposeAll();
+      questionBridge.cancelAll();
       setDebugOverride(undefined);
       await subagentBridge?.close();
       await pool.closeAll();

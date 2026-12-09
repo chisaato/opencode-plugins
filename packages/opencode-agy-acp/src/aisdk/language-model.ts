@@ -1,5 +1,8 @@
-import type { AgyAccountStore } from "../accounts/index.ts";
+import type { AgyAccountStore, ResolvedAgyAccount } from "../accounts/index.ts";
+import type { AgyAcpClient } from "../acp/client.ts";
 import type { AgySessionPool } from "../acp/pool.ts";
+import type { AgyTurnUsage } from "../acp/protocol.ts";
+import type { QuestionToolBridge } from "../acp/question-bridge.ts";
 import type { AgyStepsStore } from "../steps/index.ts";
 import {
   ACCOUNT_HEADER,
@@ -24,6 +27,12 @@ export interface AgyLanguageModelDeps {
   accountStore: AgyAccountStore;
   defaultDirectory: string;
   stepsStore?: AgyStepsStore;
+  questionBridge: QuestionToolBridge;
+  onActiveTurnCompleted?: (info: {
+    account: ResolvedAgyAccount;
+    tier?: string;
+    isolated: boolean;
+  }) => void;
 }
 
 function readHeader(
@@ -121,23 +130,26 @@ export class AgyLanguageModel {
     const account = this.deps.accountStore.resolveAccount(requestedAccountId);
 
     const { systemPrompt, userBlocks, priorHistoryText } = extractAgyPromptFromV3(options.prompt);
-    if (userBlocks.length === 0) {
-      throw new Error("No user message found in request");
-    }
 
     let cancelled = false;
-    let activeClient: { cancel: () => Promise<void> } | null = null;
+    const turnAbort = new AbortController();
+    let activeClient: AgyAcpClient | null = null;
     const modelId = this.modelId;
     const pool = this.deps.pool;
+    const questionBridge = this.deps.questionBridge;
+    let cancelStream: (() => void) | undefined;
 
     const stream = new ReadableStream<V3StreamPart>({
       start: (controller) => {
         controller.enqueue({ type: "stream-start", warnings: [] });
+
+        let open = true;
+        const enqueuePart = (part: V3StreamPart): void => {
+          if (open && !cancelled) controller.enqueue(part);
+        };
         const stepsStore = this.deps.stepsStore;
         const bridge = createAgyStreamBridge(
-          (part) => {
-            if (!cancelled) controller.enqueue(part);
-          },
+          enqueuePart,
           stepsStore
             ? {
                 onStepsUpdate: (steps, callId) => {
@@ -153,17 +165,59 @@ export class AgyLanguageModel {
               }
             : undefined,
         );
-
+        const bridgeCallbacks = {
+           onTextChunk: (text: string) => bridge.onTextChunk(text),
+           onThoughtChunk: (text: string) => bridge.onThoughtChunk(text),
+           onToolCallEvent: (event: import("../acp/protocol.ts").AgyToolCallEvent) => bridge.onToolCallEvent(event),
+        };
+        const finishOnce = (stopReason: string, usage?: AgyTurnUsage): void => {
+          if (!open) return;
+          bridge.finish(stopReason, usage);
+          open = false;
+          controller.close();
+        };
         const onAbort = () => {
+          if (!open) return;
           cancelled = true;
+          turnAbort.abort(options.abortSignal?.reason);
+          open = false;
+          questionBridge.cancel(scope);
+          void activeClient?.cancel();
+          controller.error(options.abortSignal?.reason ?? new Error("Aborted"));
+        };
+        const scope = Symbol("agy-turn");
+        cancelStream = () => {
+          cancelled = true;
+          turnAbort.abort();
+          open = false;
+          questionBridge.cancel(scope);
+          options.abortSignal?.removeEventListener("abort", onAbort);
           void activeClient?.cancel();
         };
         if (options.abortSignal?.aborted) {
           onAbort();
-          controller.error(options.abortSignal.reason ?? new Error("Aborted"));
           return;
         }
         options.abortSignal?.addEventListener("abort", onAbort, { once: true });
+
+        const cleanup = (): void => {
+          options.abortSignal?.removeEventListener("abort", onAbort);
+          questionBridge.cancel(scope);
+        };
+        const onCompleted = (): void => {
+          this.deps.onActiveTurnCompleted?.({
+            account,
+            tier: (activeClient as { tier?: string | null } | null)?.tier ?? undefined,
+            isolated,
+          });
+        };
+        // Core continues after executing a local question tool. AGY has already
+        // consumed its answer on this stream; there is no new user prompt to send.
+        if (userBlocks.length === 0) {
+          finishOnce("end_turn");
+          cleanup();
+          return;
+        }
 
         void pool
           .runInSession(
@@ -173,19 +227,24 @@ export class AgyLanguageModel {
             async (client) => {
               activeClient = client;
               try {
+                if (cancelled) return;
+                client.setElicitationHandler((params) =>
+                  cancelled ? Promise.resolve({ action: "cancel" }) :
+                    questionBridge.handle(params, enqueuePart, scope, sessionID),
+                );
                 const res = await client.prompt(userBlocks, {
                   modelId,
                   thoughtLevel,
                   systemPrompt,
                   priorHistoryText,
-                  callbacks: {
-                    onThoughtChunk: (text) => bridge.onThoughtChunk(text),
-                    onTextChunk: (text) => bridge.onTextChunk(text),
-                    onToolCallEvent: (event) => bridge.onToolCallEvent(event),
-                  },
+                  callbacks: bridgeCallbacks,
+                  abortSignal: turnAbort.signal,
                 });
-                bridge.finish(res.stopReason, res.usage);
+                finishOnce(res.stopReason, res.usage);
+                onCompleted();
               } finally {
+                client.setElicitationHandler(null);
+                questionBridge.cancel(scope);
                 activeClient = null;
               }
             },
@@ -193,19 +252,18 @@ export class AgyLanguageModel {
             { isChildSession },
           )
           .then(
-            () => {
-              options.abortSignal?.removeEventListener("abort", onAbort);
-              if (!cancelled) controller.close();
-            },
+            () => cleanup(),
             (err) => {
-              options.abortSignal?.removeEventListener("abort", onAbort);
-              if (!cancelled) controller.error(err);
+              if (open) {
+                open = false;
+                controller.error(err);
+              }
+              cleanup();
             },
           );
       },
       cancel: () => {
-        cancelled = true;
-        return activeClient?.cancel();
+        cancelStream?.();
       },
     });
 

@@ -14,13 +14,8 @@ import {
   parseSemverTriplet,
 } from "../src/detect.ts";
 import { isDebugEnabled, setDebugOverride } from "../src/log.ts";
-import {
-  buildChatCompletionResponse,
-  extractPromptPayload,
-  resolveResponseModel,
-  toAcpContentBlocks,
-  toOpenAIUsage,
-} from "../src/openai-codec.ts";
+import { extractAgyPromptFromV3 } from "../src/aisdk/prompt.ts";
+import { normalizeAgyUsage } from "../src/usage.ts";
 
 describe("detect helpers", () => {
   it("parses and compares semver triplets", () => {
@@ -164,25 +159,30 @@ describe("ACP protocol & client", () => {
   });
 });
 
-describe("OpenAI codec", () => {
+describe("V3 prompt & usage normalization", () => {
   it("converts text and base64 image parts", () => {
-    const blocks = toAcpContentBlocks([
-      { type: "text", text: "hello" },
-      { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+    const blocks = extractAgyPromptFromV3([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "hello" },
+          { type: "file", mediaType: "image/png", data: "data:image/png;base64,AAAA" },
+        ],
+      },
     ]);
-    expect(blocks).toEqual([
+    expect(blocks.userBlocks).toEqual([
       { type: "text", text: "hello" },
       { type: "image", mimeType: "image/png", data: "AAAA" },
     ]);
   });
 
   it("extracts system prompt and merges all trailing user messages after last assistant", () => {
-    const payload = extractPromptPayload([
+    const payload = extractAgyPromptFromV3([
       { role: "system", content: "sys-1" },
-      { role: "user", content: "first" },
-      { role: "assistant", content: "reply" },
-      { role: "user", content: "<hindsight_memory>ctx</hindsight_memory>" },
-      { role: "user", content: "second" },
+      { role: "user", content: [{ type: "text", text: "first" }] },
+      { role: "assistant", content: [{ type: "text", text: "reply" }] },
+      { role: "user", content: [{ type: "text", text: "<hindsight_memory>ctx</hindsight_memory>" }] },
+      { role: "user", content: [{ type: "text", text: "second" }] },
     ]);
     expect(payload.systemPrompt).toBe("sys-1");
     expect(payload.userBlocks).toEqual([
@@ -254,16 +254,9 @@ describe("OpenAI codec", () => {
     }
   });
 
-  it("builds completion response with resolved model name", () => {
-    expect(resolveResponseModel(undefined)).toBe("antigravity");
-    const res = buildChatCompletionResponse("id-1", resolveResponseModel("gemini-4-neon"), "hi");
-    expect(res.model).toBe("gemini-4-neon");
-    expect(res.choices[0]?.message.content).toBe("hi");
-  });
-
-  it("maps ACP turn usage including cache and thought tokens to OpenAI usage", () => {
+  it("maps ACP turn usage including cache and thought tokens", () => {
     expect(
-      toOpenAIUsage({
+      normalizeAgyUsage({
         inputTokens: 15501,
         outputTokens: 53,
         totalTokens: 15554,
@@ -272,37 +265,35 @@ describe("OpenAI codec", () => {
         thoughtTokens: 51,
       }),
     ).toEqual({
-      prompt_tokens: 15501,
-      completion_tokens: 53,
-      total_tokens: 15554,
-      prompt_tokens_details: {
-        cached_tokens: 12000,
-        cache_write_tokens: 500,
-      },
-      completion_tokens_details: {
-        reasoning_tokens: 51,
-      },
+      promptTokens: 15501,
+      nonCachedInputTokens: 3001,
+      cachedReadTokens: 12000,
+      cachedWriteTokens: 500,
+      outputTokens: 53,
+      visibleOutputTokens: 2,
+      reasoningTokens: 51,
     });
   });
 
   it("normalizes non-cached inputTokens < cachedReadTokens and caps multi-step usage by contextUsedTokens", () => {
     expect(
-      toOpenAIUsage({
+      normalizeAgyUsage({
         inputTokens: 2000,
         outputTokens: 100,
         totalTokens: 2100,
         cachedReadTokens: 8000,
       }),
     ).toEqual({
-      prompt_tokens: 10000,
-      completion_tokens: 100,
-      total_tokens: 10100,
-      prompt_tokens_details: {
-        cached_tokens: 8000,
-      },
+      promptTokens: 10000,
+      nonCachedInputTokens: 2000,
+      cachedReadTokens: 8000,
+      cachedWriteTokens: 0,
+      outputTokens: 100,
+      visibleOutputTokens: 100,
+      reasoningTokens: 0,
     });
 
-    const multiStep = toOpenAIUsage({
+    const multiStep = normalizeAgyUsage({
       inputTokens: 5000,
       outputTokens: 2616,
       totalTokens: 1_384_391,
@@ -310,10 +301,9 @@ describe("OpenAI codec", () => {
       thoughtTokens: 3253,
       contextUsedTokens: 140_000,
     });
-    expect(multiStep?.prompt_tokens).toBe(140_000);
-    expect(multiStep?.completion_tokens).toBe(2616);
-    expect(multiStep?.total_tokens).toBe(142_616);
-    expect(multiStep?.prompt_tokens_details?.cached_tokens).toBeLessThanOrEqual(140_000);
-    expect(multiStep?.prompt_tokens_details?.cached_tokens).toBeGreaterThan(130_000);
+    expect(multiStep?.promptTokens).toBe(140_000);
+    expect(multiStep?.outputTokens).toBe(2616);
+    expect(multiStep?.cachedReadTokens).toBeLessThanOrEqual(140_000);
+    expect(multiStep?.cachedReadTokens).toBeGreaterThan(130_000);
   });
 });

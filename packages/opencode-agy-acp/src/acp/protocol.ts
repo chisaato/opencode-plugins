@@ -91,6 +91,16 @@ export function supportsAppendSystemPrompt(init: InitializeResponse | undefined)
   return meta?.antigravity?.systemPrompt?.append === true;
 }
 
+export function extractAccountTier(meta: unknown): string | undefined {
+  if (!meta || typeof meta !== "object") return undefined;
+  const agy = (meta as { antigravity?: unknown }).antigravity;
+  if (!agy || typeof agy !== "object") return undefined;
+  const tier = (agy as { tier?: unknown }).tier;
+  if (!tier || typeof tier !== "object") return undefined;
+  const name = (tier as { name?: unknown }).name;
+  return typeof name === "string" && name.trim() ? name.trim() : undefined;
+}
+
 export function normalizeThoughtLevel(
   thoughtLevel: string | undefined,
   configOptions?: readonly SessionConfigOption[] | null,

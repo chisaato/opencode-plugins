@@ -43,6 +43,8 @@ function userMessageToBlocks(msg: Extract<V3PromptMessage, { role: "user" }>): C
       const data = toBase64Data(part);
       if (data) {
         blocks.push({ type: "image", mimeType: part.mediaType, data });
+      } else {
+        throw new Error(`AGY ACP does not support this attachment: ${part.filename ?? part.mediaType}`);
       }
     }
   }
