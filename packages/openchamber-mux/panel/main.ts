@@ -1,7 +1,6 @@
 import { connectHost, type HostReadyContext } from "@openchamber/sdk"
 import {
   applyHostReady,
-  GUEST_UI_LOOK_CSS,
   mountBadge,
   mountBanner,
   mountButton,
@@ -43,6 +42,7 @@ import {
   sortTasks,
   taskOwnership,
   taskCommandText,
+  taskShortStatusLabel,
   taskStatusLabel,
   canReadLogs,
   statusMeta,
@@ -87,10 +87,10 @@ ${MUX_SHARED_CSS}
 
 .mux-panel-title {
   margin: 0;
-  font-size: 0.9375rem;
+  font-size: var(--mux-type-section);
   font-weight: 600;
   letter-spacing: -0.01em;
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
 }
 
 .mux-panel-header-actions {
@@ -106,9 +106,9 @@ ${MUX_SHARED_CSS}
   flex-direction: column;
   gap: 10px;
   padding: 12px;
-  border-radius: var(--oc-radius, 9px);
-  border: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 75%, transparent);
-  background: var(--oc-elevated, transparent);
+  border-radius: var(--oc-radius, var(--radius, 9px));
+  border: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 75%, transparent);
+  background: var(--oc-elevated, var(--surface-elevated, transparent));
   flex: 0 0 auto;
 }
 
@@ -121,8 +121,8 @@ ${MUX_SHARED_CSS}
 }
 
 .mux-launcher-hint {
-  font-size: 0.75rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-meta);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
 }
 
 .mux-launcher-grid {
@@ -198,9 +198,9 @@ ${MUX_SHARED_CSS}
   flex-direction: column;
   gap: 6px;
   padding: 8px;
-  border-radius: var(--oc-radius, 9px);
-  border: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 58%, transparent);
-  background: color-mix(in srgb, var(--oc-fg, currentColor) 2.5%, transparent);
+  border-radius: var(--oc-radius, var(--radius, 9px));
+  border: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 58%, transparent);
+  background: color-mix(in srgb, var(--oc-fg, var(--surface-foreground, currentColor)) 2.5%, transparent);
 }
 
 .mux-group-head {
@@ -209,7 +209,7 @@ ${MUX_SHARED_CSS}
   justify-content: space-between;
   gap: 8px;
   padding: 1px 2px 6px;
-  border-bottom: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 45%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 45%, transparent);
   min-width: 0;
 }
 
@@ -229,17 +229,17 @@ ${MUX_SHARED_CSS}
 }
 
 .mux-group-project {
-  font-size: 0.78rem;
+  font-size: var(--mux-type-label);
   font-weight: 600;
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .mux-group-session {
-  font-size: 0.6875rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-micro);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -262,33 +262,39 @@ ${MUX_SHARED_CSS}
   flex-direction: column;
   gap: 6px;
   padding: 10px 11px;
-  border-radius: calc(var(--oc-radius, 9px) - 1px);
-  border: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 65%, transparent);
-  background: color-mix(in srgb, var(--oc-elevated, transparent) 75%, transparent);
+  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 1px));
+  border: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 65%, transparent);
+  background: color-mix(in srgb, var(--oc-elevated, var(--surface-elevated, transparent)) 75%, transparent);
   cursor: pointer;
   transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
 }
 
 .mux-card:hover {
-  border-color: color-mix(in srgb, var(--oc-fg, currentColor) 28%, transparent);
-  background: var(--oc-elevated, transparent);
+  border-color: color-mix(in srgb, var(--oc-fg, var(--surface-foreground, currentColor)) 28%, transparent);
+  background: var(--oc-elevated, var(--surface-elevated, transparent));
+}
+
+.mux-card:focus-visible {
+  outline: 2px solid var(--oc-focus, var(--interactive-focus-ring, var(--oc-primary, var(--primary, #3b82f6))));
+  outline-offset: -2px;
 }
 
 .mux-card[data-selected="true"] {
-  border-color: var(--oc-primary, currentColor);
-  background: color-mix(in srgb, var(--oc-primary, #3b82f6) 7%, var(--oc-elevated, transparent));
-  box-shadow: inset 2.5px 0 0 0 var(--oc-primary, currentColor);
+  border-color: var(--oc-primary, var(--primary, currentColor));
+  background: color-mix(in srgb, var(--oc-primary, var(--primary, #3b82f6)) 7%, var(--oc-elevated, var(--surface-elevated, transparent)));
+  box-shadow: inset 3px 0 0 0 var(--oc-primary, var(--primary, currentColor));
 }
 
 .mux-card[data-status="failed"]:not([data-selected="true"]) {
-  border-left: 2.5px solid var(--oc-error, #ef4444);
+  box-shadow: inset 3px 0 0 0 var(--oc-error, var(--status-error, #ef4444));
 }
 
 .mux-card-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   min-width: 0;
 }
 
@@ -296,14 +302,14 @@ ${MUX_SHARED_CSS}
   display: flex;
   align-items: center;
   gap: 7px;
-  min-width: 0;
-  flex: 1 1 auto;
+  min-width: min(100%, calc(96rem / 14));
+  flex: 1 1 calc(112rem / 14);
 }
 
 .mux-card-name {
-  font-size: 0.84rem;
+  font-size: var(--mux-type-body);
   font-weight: 600;
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -312,8 +318,9 @@ ${MUX_SHARED_CSS}
 .mux-card-badges {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
 }
 
 .mux-card-meta {
@@ -321,13 +328,13 @@ ${MUX_SHARED_CSS}
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  font-size: 0.72rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-micro);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
 }
 
 .mux-card-cmd {
-  font-size: 0.75rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-meta);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -343,13 +350,13 @@ ${MUX_SHARED_CSS}
 
 .mux-card-remove {
   margin-left: auto;
-  color: var(--oc-muted, inherit);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
   transition: opacity 140ms ease, color 140ms ease, background 140ms ease;
 }
 
 @media (hover: hover) {
   .mux-card-remove {
-    opacity: 0.35;
+    opacity: 0.75;
   }
   .mux-card:hover .mux-card-remove,
   .mux-card:focus-within .mux-card-remove,
@@ -359,7 +366,7 @@ ${MUX_SHARED_CSS}
 }
 
 .mux-card-remove:hover {
-  color: var(--oc-error-text, var(--oc-error, #ef4444));
+  color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, #ef4444))));
 }
 
 .mux-card-confirm,
@@ -370,31 +377,27 @@ ${MUX_SHARED_CSS}
   flex-wrap: wrap;
   gap: 6px;
   padding: 5px 8px;
-  border-radius: calc(var(--oc-radius, 9px) - 3px);
-  border: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 65%, transparent);
-  background: color-mix(in srgb, var(--oc-fg, currentColor) 4%, transparent);
+  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 3px));
+  border: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 65%, transparent);
+  background: color-mix(in srgb, var(--oc-fg, var(--surface-foreground, currentColor)) 4%, transparent);
 }
 
 .mux-card-confirm[data-running="true"],
 .mux-insp-confirm[data-running="true"] {
-  border-color: color-mix(in srgb, var(--oc-error, #ef4444) 42%, transparent);
-  background: color-mix(in srgb, var(--oc-error, #ef4444) 9%, transparent);
+  border-color: color-mix(in srgb, var(--oc-error, var(--status-error, #ef4444)) 42%, transparent);
+  background: color-mix(in srgb, var(--oc-error, var(--status-error, #ef4444)) 9%, transparent);
 }
 
 .mux-card-confirm-text,
 .mux-insp-confirm-text {
-  font-size: 0.72rem;
+  font-size: var(--mux-type-micro);
   font-weight: 500;
-  color: var(--oc-fg, inherit);
-}
-
-.mux-insp-confirm-text {
-  font-size: 0.78rem;
+  color: var(--oc-fg, var(--surface-foreground, inherit));
 }
 
 .mux-card-confirm[data-running="true"] .mux-card-confirm-text,
 .mux-insp-confirm[data-running="true"] .mux-insp-confirm-text {
-  color: var(--oc-error-text, var(--oc-error, #ef4444));
+  color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, #ef4444))));
 }
 
 .mux-card-confirm-btns,
@@ -411,11 +414,18 @@ ${MUX_SHARED_CSS}
   flex-direction: column;
   gap: 8px;
   padding: 12px;
-  border-radius: var(--oc-radius, 9px);
-  border: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 70%, transparent);
-  background: var(--oc-elevated, transparent);
+  border-radius: var(--oc-radius, var(--radius, 9px));
+  border: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 70%, transparent);
+  background: var(--oc-elevated, var(--surface-elevated, transparent));
   min-width: 0;
   min-height: 280px;
+}
+
+@media (min-width: 680px) {
+  .mux-inspector {
+    min-height: 0;
+    overflow-y: auto;
+  }
 }
 
 .mux-inspector-head {
@@ -443,9 +453,9 @@ ${MUX_SHARED_CSS}
 
 .mux-inspector-name {
   margin: 0;
-  font-size: 0.9375rem;
+  font-size: var(--mux-type-section);
   font-weight: 600;
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
   word-break: break-word;
 }
 
@@ -458,11 +468,11 @@ ${MUX_SHARED_CSS}
 
 .mux-inspector-cmd {
   padding: 6px 9px;
-  border-radius: calc(var(--oc-radius, 9px) - 3px);
-  background: color-mix(in srgb, var(--oc-fg, currentColor) 4%, transparent);
-  font-size: 0.75rem;
-  color: var(--oc-fg, inherit);
-  word-break: break-all;
+  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 3px));
+  background: color-mix(in srgb, var(--oc-fg, var(--surface-foreground, currentColor)) 4%, transparent);
+  font-size: var(--mux-type-meta);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
+  overflow-wrap: anywhere;
 }
 
 .mux-meta-grid {
@@ -470,8 +480,8 @@ ${MUX_SHARED_CSS}
   align-items: center;
   flex-wrap: wrap;
   gap: 6px 12px;
-  font-size: 0.74rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-meta);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
 }
 
 .mux-meta-item {
@@ -483,7 +493,7 @@ ${MUX_SHARED_CSS}
 }
 
 .mux-meta-value {
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -496,19 +506,24 @@ ${MUX_SHARED_CSS}
   gap: 6px;
   max-width: 100%;
   padding: 4px 8px;
-  border-radius: calc(var(--oc-radius, 9px) - 3px);
-  border: 1px dashed color-mix(in srgb, var(--oc-border, currentColor) 85%, transparent);
+  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 3px));
+  border: 1px dashed color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 85%, transparent);
   background: transparent;
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
   font-family: var(--oc-mono, var(--font-mono, monospace));
-  font-size: 0.73rem;
+  font-size: var(--mux-type-micro);
   cursor: pointer;
   transition: background 140ms ease, border-color 140ms ease;
 }
 
 .mux-attach-chip:hover {
-  background: var(--oc-hover, transparent);
-  border-color: var(--oc-primary, currentColor);
+  background: var(--oc-hover, var(--interactive-hover, transparent));
+  border-color: var(--oc-primary, var(--primary, currentColor));
+}
+
+.mux-attach-chip:focus-visible {
+  outline: 2px solid var(--oc-focus, var(--interactive-focus-ring, var(--oc-primary, var(--primary, #3b82f6))));
+  outline-offset: 1px;
 }
 
 .mux-attach-chip-cmd {
@@ -519,9 +534,9 @@ ${MUX_SHARED_CSS}
 
 .mux-attach-chip-tag {
   flex: 0 0 auto;
-  color: var(--oc-primary-text, var(--oc-primary, inherit));
+  color: var(--oc-primary-text, var(--primary-text, var(--oc-primary, var(--primary, inherit))));
   font-family: var(--oc-font, var(--font-sans, sans-serif));
-  font-size: 0.7rem;
+  font-size: var(--mux-type-micro);
   font-weight: 500;
 }
 
@@ -532,7 +547,7 @@ ${MUX_SHARED_CSS}
   flex-wrap: wrap;
   gap: 8px;
   padding-top: 4px;
-  border-top: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 45%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 45%, transparent);
 }
 
 .mux-log-toolbar-left {
@@ -550,9 +565,10 @@ ${MUX_SHARED_CSS}
 
 .mux-stdin-bar {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  flex: 0 0 auto;
   padding-top: 2px;
 }
 
@@ -566,39 +582,46 @@ ${MUX_SHARED_CSS}
   align-items: center;
   gap: 8px;
   flex: 0 0 auto;
-  padding-bottom: 1px;
 }
 
-/* 关闭会话确认弹窗 */
-.mux-dialog-backdrop {
+/* 原生模态弹窗 */
+dialog.mux-dialog {
   position: fixed;
   inset: 0;
+  margin: auto;
   z-index: 60;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  background: rgb(0 0 0 / 0.45);
-  backdrop-filter: blur(2px);
+  width: min(420px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: 90dvh;
+  padding: 0;
+  border-radius: 12px;
+  border: 1px solid var(--oc-sdk-float-edge, color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 75%, transparent));
+  background: var(--surface-elevated, var(--oc-elevated, var(--surface-background, var(--oc-bg, #1c1c1e))));
+  color: var(--oc-elevated-fg, var(--surface-elevated-foreground, var(--oc-fg, var(--surface-foreground, inherit))));
+  box-shadow: var(--oc-sdk-float, 0 12px 32px rgb(0 0 0 / 0.28));
 }
 
-.mux-dialog {
-  width: min(420px, 100%);
-  max-height: 90dvh;
-  overflow-y: auto;
+dialog.mux-dialog[open] {
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 14px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--oc-sdk-float-edge, color-mix(in srgb, var(--oc-border, currentColor) 75%, transparent));
-  background: var(--surface-elevated, var(--oc-elevated, var(--surface-background, var(--oc-bg, #1c1c1e))));
-  color: var(--oc-elevated-fg, var(--oc-fg, inherit));
-  box-shadow: var(--oc-sdk-float, 0 12px 32px rgb(0 0 0 / 0.28));
+  overflow-y: auto;
 }
 
-.mux-dialog--wide {
-  width: min(480px, 100%);
+dialog.mux-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.mux-dialog::backdrop {
+  background: rgb(0 0 0 / 0.45);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+dialog.mux-dialog--wide {
+  width: min(480px, calc(100vw - 32px));
 }
 
 .mux-dialog-head {
@@ -609,13 +632,13 @@ ${MUX_SHARED_CSS}
 
 .mux-dialog-title {
   margin: 0;
-  font-size: 0.9375rem;
+  font-size: var(--mux-type-section);
   font-weight: 600;
-  color: var(--oc-error-text, var(--oc-error, #ef4444));
+  color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, #ef4444))));
 }
 
 .mux-dialog-title--neutral {
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
 }
 
 .mux-dialog-meta {
@@ -623,24 +646,24 @@ ${MUX_SHARED_CSS}
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  font-size: 0.75rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-meta);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
 }
 
 .mux-dialog-body {
   margin: 0;
-  font-size: 0.8125rem;
+  font-size: var(--mux-type-label);
   line-height: 1.5;
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
 }
 
 .mux-dialog-error {
   padding: 7px 10px;
-  border-radius: calc(var(--oc-radius, 9px) - 2px);
-  border: 1px solid color-mix(in srgb, var(--oc-error, #ef4444) 40%, transparent);
-  background: color-mix(in srgb, var(--oc-error, #ef4444) 10%, transparent);
-  color: var(--oc-error-text, var(--oc-error, #ef4444));
-  font-size: 0.78rem;
+  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 2px));
+  border: 1px solid color-mix(in srgb, var(--oc-error, var(--status-error, #ef4444)) 40%, transparent);
+  background: color-mix(in srgb, var(--oc-error, var(--status-error, #ef4444)) 10%, transparent);
+  color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, #ef4444))));
+  font-size: var(--mux-type-meta);
   line-height: 1.45;
 }
 
@@ -653,9 +676,9 @@ ${MUX_SHARED_CSS}
 }
 
 .mux-history-summary {
-  font-size: 0.78rem;
+  font-size: var(--mux-type-meta);
   font-weight: 500;
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
 }
 
 .mux-history-list {
@@ -663,9 +686,9 @@ ${MUX_SHARED_CSS}
   flex-direction: column;
   max-height: min(240px, 38dvh);
   overflow-y: auto;
-  border-radius: calc(var(--oc-radius, 9px) - 2px);
-  border: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 65%, transparent);
-  background: color-mix(in srgb, var(--oc-fg, currentColor) 2.5%, transparent);
+  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 2px));
+  border: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 65%, transparent);
+  background: color-mix(in srgb, var(--oc-fg, var(--surface-foreground, currentColor)) 2.5%, transparent);
 }
 
 .mux-history-item {
@@ -673,7 +696,7 @@ ${MUX_SHARED_CSS}
   flex-direction: column;
   gap: 3px;
   padding: 8px 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 45%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 45%, transparent);
 }
 
 .mux-history-item:last-child {
@@ -691,9 +714,9 @@ ${MUX_SHARED_CSS}
 .mux-history-name {
   flex: 1 1 120px;
   min-width: 0;
-  font-size: 0.8rem;
+  font-size: var(--mux-type-meta);
   font-weight: 600;
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -701,14 +724,14 @@ ${MUX_SHARED_CSS}
 
 .mux-history-time {
   flex: 0 0 auto;
-  font-size: 0.7rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-micro);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
   white-space: nowrap;
 }
 
 .mux-history-cmd {
-  font-size: 0.72rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-micro);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -716,10 +739,10 @@ ${MUX_SHARED_CSS}
 
 .mux-history-empty {
   padding: 16px 12px;
-  border-radius: calc(var(--oc-radius, 9px) - 2px);
-  border: 1px dashed color-mix(in srgb, var(--oc-border, currentColor) 65%, transparent);
-  font-size: 0.8rem;
-  color: var(--oc-muted, inherit);
+  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 2px));
+  border: 1px dashed color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 65%, transparent);
+  font-size: var(--mux-type-meta);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
   text-align: center;
 }
 
@@ -728,10 +751,10 @@ ${MUX_SHARED_CSS}
   flex-direction: column;
   gap: 6px;
   padding: 10px;
-  border-radius: calc(var(--oc-radius, 9px) - 2px);
-  border: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 65%, transparent);
-  background: color-mix(in srgb, var(--oc-fg, currentColor) 3%, transparent);
-  font-size: 0.78rem;
+  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 2px));
+  border: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 65%, transparent);
+  background: color-mix(in srgb, var(--oc-fg, var(--surface-foreground, currentColor)) 3%, transparent);
+  font-size: var(--mux-type-meta);
 }
 
 .mux-history-result-counts {
@@ -748,9 +771,9 @@ ${MUX_SHARED_CSS}
 }
 
 .mux-history-result-label {
-  font-size: 0.74rem;
+  font-size: var(--mux-type-meta);
   font-weight: 600;
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
 }
 
 .mux-history-result-items {
@@ -758,15 +781,15 @@ ${MUX_SHARED_CSS}
   padding-left: 16px;
   max-height: 120px;
   overflow-y: auto;
-  font-size: 0.74rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-meta);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
 .mux-history-result-items--error {
-  color: var(--oc-error-text, var(--oc-error, #ef4444));
+  color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, #ef4444))));
 }
 `
 
@@ -806,12 +829,8 @@ const client = createMuxClient(host)
 const root = document.getElementById("root")
 
 if (root) {
-  injectStyle("oc-look", GUEST_UI_LOOK_CSS)
-  injectStyle("mux-panel", PANEL_CSS)
-
   const app = document.createElement("div")
   app.className = "oc-sdk mux-panel"
-  root.append(app)
 
   // --- 状态 ---
   let currentDirectory: string | null = null
@@ -888,9 +907,7 @@ if (root) {
     variant: "ghost",
     size: "sm",
     onClick: () => {
-      if (historyController.open()) {
-        historyDialogCancelNode?.focus()
-      }
+      historyController.open()
     },
   })
 
@@ -1333,16 +1350,81 @@ if (root) {
 
   workspaceEl.append(listPane, inspectorPane)
 
-  // --- 关闭会话确认弹层 ---
-  const closeDialogBackdrop = document.createElement("div")
-  closeDialogBackdrop.className = "mux-dialog-backdrop"
-  closeDialogBackdrop.hidden = true
+  function isDialogOpen(dialog: HTMLDialogElement): boolean {
+    return dialog.open || dialog.hasAttribute("open")
+  }
 
-  const closeDialogEl = document.createElement("div")
-  closeDialogEl.className = "mux-dialog oc-sdk-popup"
-  closeDialogEl.setAttribute("role", "dialog")
-  closeDialogEl.setAttribute("aria-modal", "true")
+  function isOutsideDialogRect(event: PointerEvent, dialog: HTMLDialogElement): boolean {
+    const rect = dialog.getBoundingClientRect()
+    return (
+      event.clientX < rect.left
+      || event.clientX > rect.right
+      || event.clientY < rect.top
+      || event.clientY > rect.bottom
+    )
+  }
+
+  function openModalDialog(dialog: HTMLDialogElement, fallbackFocusTarget?: HTMLElement): void {
+    if (typeof dialog.showModal === "function") {
+      if (!dialog.open) dialog.showModal()
+      return
+    }
+    if (!dialog.hasAttribute("open")) {
+      dialog.setAttribute("open", "")
+      fallbackFocusTarget?.focus()
+    }
+  }
+
+  function closeModalDialog(dialog: HTMLDialogElement): void {
+    if (typeof dialog.close === "function") {
+      if (dialog.open) dialog.close()
+      return
+    }
+    dialog.removeAttribute("open")
+  }
+
+  function bindModalDialog(
+    dialog: HTMLDialogElement,
+    options: { canDismiss: () => boolean; onDismiss: () => void },
+  ): void {
+    dialog.addEventListener("cancel", (event) => {
+      if (!options.canDismiss()) {
+        event.preventDefault()
+      }
+    })
+
+    dialog.addEventListener("close", () => {
+      options.onDismiss()
+    })
+
+    const supportsNativeLightDismiss =
+      typeof dialog.showModal === "function" && "closedBy" in HTMLDialogElement.prototype
+    if (!supportsNativeLightDismiss) {
+      let pressedOutside = false
+      dialog.addEventListener("pointerdown", (event) => {
+        pressedOutside = isDialogOpen(dialog) && options.canDismiss() && isOutsideDialogRect(event, dialog)
+      })
+      dialog.addEventListener("pointerup", (event) => {
+        const shouldClose = pressedOutside
+        pressedOutside = false
+        if (shouldClose && isDialogOpen(dialog) && options.canDismiss() && isOutsideDialogRect(event, dialog)) {
+          closeModalDialog(dialog)
+          if (typeof dialog.close !== "function") {
+            options.onDismiss()
+          }
+        }
+      })
+      dialog.addEventListener("pointercancel", () => {
+        pressedOutside = false
+      })
+    }
+  }
+
+  // --- 关闭会话确认弹窗 ---
+  const closeDialogEl = document.createElement("dialog")
+  closeDialogEl.className = "mux-dialog"
   closeDialogEl.setAttribute("aria-labelledby", "mux-close-dialog-title")
+  closeDialogEl.setAttribute("closedby", "any")
 
   const closeDialogHead = document.createElement("div")
   closeDialogHead.className = "mux-dialog-head"
@@ -1383,28 +1465,28 @@ if (root) {
     },
   })
   const closeDialogCancelNode = closeDialogFoot.children[0] as HTMLButtonElement | undefined
+  if (closeDialogCancelNode) {
+    closeDialogCancelNode.autofocus = true
+    closeDialogCancelNode.setAttribute("autofocus", "")
+  }
 
   closeDialogEl.append(closeDialogHead, closeDialogBody, closeDialogErrorEl, closeDialogFoot)
-  closeDialogBackdrop.append(closeDialogEl)
 
-  closeDialogBackdrop.addEventListener("click", (event) => {
-    if (event.target !== closeDialogBackdrop) return
-    if (pendingCloseSession && busyActions.has(sessionBusyKey(pendingCloseSession.muxSession))) return
-    pendingCloseSession = null
-    closeDialogError = ""
-    renderCloseDialog()
+  bindModalDialog(closeDialogEl, {
+    canDismiss: () => !(pendingCloseSession && busyActions.has(sessionBusyKey(pendingCloseSession.muxSession))),
+    onDismiss: () => {
+      if (!pendingCloseSession) return
+      pendingCloseSession = null
+      closeDialogError = ""
+      renderCloseDialog()
+    },
   })
 
-  // --- 清理历史确认弹层 ---
-  const historyDialogBackdrop = document.createElement("div")
-  historyDialogBackdrop.className = "mux-dialog-backdrop"
-  historyDialogBackdrop.hidden = true
-
-  const historyDialogEl = document.createElement("div")
-  historyDialogEl.className = "mux-dialog mux-dialog--wide oc-sdk-popup"
-  historyDialogEl.setAttribute("role", "dialog")
-  historyDialogEl.setAttribute("aria-modal", "true")
+  // --- 清理历史确认弹窗 ---
+  const historyDialogEl = document.createElement("dialog")
+  historyDialogEl.className = "mux-dialog mux-dialog--wide"
   historyDialogEl.setAttribute("aria-labelledby", "mux-history-dialog-title")
+  historyDialogEl.setAttribute("closedby", "any")
 
   const historyDialogHead = document.createElement("div")
   historyDialogHead.className = "mux-dialog-head"
@@ -1479,6 +1561,10 @@ if (root) {
   const [historyDialogCancelNode, historyRetryNode, historyConfirmNode] = Array.from(
     historyDialogFoot.children,
   ) as HTMLElement[]
+  if (historyDialogCancelNode instanceof HTMLButtonElement) {
+    historyDialogCancelNode.autofocus = true
+    historyDialogCancelNode.setAttribute("autofocus", "")
+  }
 
   historyDialogEl.append(
     historyDialogHead,
@@ -1491,11 +1577,14 @@ if (root) {
     historyErrorEl,
     historyDialogFoot,
   )
-  historyDialogBackdrop.append(historyDialogEl)
 
-  historyDialogBackdrop.addEventListener("click", (event) => {
-    if (event.target !== historyDialogBackdrop) return
-    historyController.close()
+  bindModalDialog(historyDialogEl, {
+    canDismiss: () => !historyController.getState()?.cleaning,
+    onDismiss: () => {
+      if (historyController.getState()) {
+        historyController.close()
+      }
+    },
   })
 
   function clearRemovedTaskUiState(removedIds: readonly string[]): void {
@@ -1510,8 +1599,11 @@ if (root) {
 
   function renderHistoryDialog(): void {
     const state = historyController.getState()
-    historyDialogBackdrop.hidden = !state
-    if (!state) return
+    if (!state) {
+      closeModalDialog(historyDialogEl)
+      return
+    }
+    historyDialogEl.setAttribute("closedby", state.cleaning ? "none" : "any")
 
     historyDialogMeta.textContent = ""
     const pathSpan = document.createElement("span")
@@ -1688,6 +1780,8 @@ if (root) {
       loading: state.cleaning,
       disabled: state.previewLoading || state.cleaning || state.previewTasks.length === 0,
     })
+
+    openModalDialog(historyDialogEl, historyDialogCancelNode)
   }
 
   const historyController = createHistoryDialogController({
@@ -1704,14 +1798,18 @@ if (root) {
   const handleGlobalKeydown = (event: KeyboardEvent): void => {
     if (event.key !== "Escape") return
     if (historyController.getState()) {
-      historyController.close()
+      if (typeof historyDialogEl.showModal !== "function") {
+        historyController.close()
+      }
       return
     }
     if (pendingCloseSession) {
-      if (busyActions.has(sessionBusyKey(pendingCloseSession.muxSession))) return
-      pendingCloseSession = null
-      closeDialogError = ""
-      renderCloseDialog()
+      if (typeof closeDialogEl.showModal !== "function") {
+        if (busyActions.has(sessionBusyKey(pendingCloseSession.muxSession))) return
+        pendingCloseSession = null
+        closeDialogError = ""
+        renderCloseDialog()
+      }
       return
     }
     if (confirmRemoveTaskId || inspConfirmRemoveTaskId) {
@@ -1730,9 +1828,11 @@ if (root) {
     loadingSlot,
     globalEmptySlot,
     workspaceEl,
-    closeDialogBackdrop,
-    historyDialogBackdrop,
+    closeDialogEl,
+    historyDialogEl,
   )
+  injectStyle("mux-panel", PANEL_CSS)
+  root.append(app)
 
   // --- 事件绑定 ---
   scopeProjectBtn.addEventListener("click", () => {
@@ -1956,15 +2056,17 @@ if (root) {
     }
     closeDialogError = ""
     renderCloseDialog()
-    closeDialogCancelNode?.focus()
   }
 
   function renderCloseDialog(): void {
     const target = pendingCloseSession
-    closeDialogBackdrop.hidden = !target
-    if (!target) return
+    if (!target) {
+      closeModalDialog(closeDialogEl)
+      return
+    }
 
     const closing = busyActions.has(sessionBusyKey(target.muxSession))
+    closeDialogEl.setAttribute("closedby", closing ? "none" : "any")
     closeDialogMeta.textContent = ""
     const sessionSpan = document.createElement("span")
     sessionSpan.className = "mux-mono"
@@ -1986,6 +2088,7 @@ if (root) {
 
     closeDialogCancelBtn.update({ disabled: closing })
     closeDialogConfirmBtn.update({ loading: closing, disabled: closing })
+    openModalDialog(closeDialogEl, closeDialogCancelNode)
   }
 
   function groupVisibleTasks(allSorted: readonly TaskView[], visible: readonly TaskView[]): SessionGroup[] {
@@ -2060,6 +2163,7 @@ if (root) {
     const card = document.createElement("article")
     card.className = "mux-card"
     card.tabIndex = 0
+    card.setAttribute("role", "option")
 
     const top = document.createElement("div")
     top.className = "mux-card-top"
@@ -2229,13 +2333,15 @@ if (root) {
       const confirmingRemove = confirmRemoveTaskId === task.id
 
       card.dataset.selected = selected ? "true" : "false"
+      card.setAttribute("aria-selected", selected ? "true" : "false")
       card.dataset.status = task.status
       dot.dataset.status = task.status
       nameEl.textContent = task.name
       nameEl.title = task.name
 
       rolePill.textContent = roleLabel(task.role)
-      statusBadge.update({ label: taskStatusLabel(task), tone: meta.tone })
+      statusBadge.update({ label: taskShortStatusLabel(task), tone: meta.tone })
+      statusSlot.title = taskStatusLabel(task)
 
       if (task.exitCode !== undefined && !isRunning) {
         exitPill.hidden = false
@@ -2391,6 +2497,8 @@ if (root) {
 
     const cardsContainer = document.createElement("div")
     cardsContainer.className = "mux-group-cards"
+    cardsContainer.setAttribute("role", "listbox")
+    cardsContainer.setAttribute("aria-label", `会话 ${initialGroup.muxSession} 任务列表`)
 
     section.append(head, cardsContainer)
 

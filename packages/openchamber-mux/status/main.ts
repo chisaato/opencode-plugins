@@ -1,7 +1,6 @@
 import { connectHost, type HostReadyContext } from "@openchamber/sdk"
 import {
   applyHostReady,
-  GUEST_UI_LOOK_CSS,
   mountBanner,
   mountButton,
   mountEmpty,
@@ -16,7 +15,7 @@ import { copyTextWithToast, createMuxClient, formatClientError, type FormattedEr
 import { createLogViewport, type LogViewport } from "../src/ui/log-viewer"
 import { createPoller } from "../src/ui/poller"
 import { injectStyle, MUX_SHARED_CSS } from "../src/ui/styles"
-import { canReadLogs, isAttachable, roleLabel, sortTasks, statusMeta, summarizeTasks, taskOwnership, taskCommandText, taskStatusLabel } from "../src/ui/tasks"
+import { canReadLogs, isAttachable, roleLabel, sortTasks, statusMeta, summarizeTasks, taskOwnership, taskCommandText, taskShortStatusLabel, taskStatusLabel } from "../src/ui/tasks"
 
 const STATUS_CSS = `
 ${MUX_SHARED_CSS}
@@ -25,7 +24,7 @@ ${MUX_SHARED_CSS}
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 2px 0 4px;
+  padding: 4px 2px;
   min-width: 0;
 }
 
@@ -46,8 +45,8 @@ ${MUX_SHARED_CSS}
 }
 
 .mux-status-backend {
-  font-size: 0.7rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-micro);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
 }
 
 .mux-status-header-actions {
@@ -69,26 +68,27 @@ ${MUX_SHARED_CSS}
   flex-direction: column;
   gap: 6px;
   padding: 8px 10px;
-  border-radius: calc(var(--oc-radius, 9px) - 2px);
-  border: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 60%, transparent);
-  background: color-mix(in srgb, var(--oc-elevated, transparent) 72%, transparent);
-  transition: border-color 140ms ease, background 140ms ease;
+  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 2px));
+  border: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 60%, transparent);
+  background: color-mix(in srgb, var(--oc-elevated, var(--surface-elevated, transparent)) 72%, transparent);
+  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
 }
 
 .mux-status-row[data-status="running"] {
-  border-left: 2.5px solid var(--oc-info, #3b82f6);
+  box-shadow: inset 3px 0 0 0 var(--oc-info, var(--status-info, #3b82f6));
 }
 
 .mux-status-row[data-status="failed"] {
-  border-left: 2.5px solid var(--oc-error, #ef4444);
-  background: color-mix(in srgb, var(--oc-error, #ef4444) 5%, var(--oc-elevated, transparent));
+  box-shadow: inset 3px 0 0 0 var(--oc-error, var(--status-error, #ef4444));
+  background: color-mix(in srgb, var(--oc-error, var(--status-error, #ef4444)) 5%, var(--oc-elevated, var(--surface-elevated, transparent)));
 }
 
 .mux-status-row-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 4px 6px;
   min-width: 0;
 }
 
@@ -96,14 +96,14 @@ ${MUX_SHARED_CSS}
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-  flex: 1 1 auto;
+  min-width: min(100%, calc(88rem / 14));
+  flex: 1 1 calc(104rem / 14);
 }
 
 .mux-status-name {
-  font-size: 0.8125rem;
+  font-size: var(--mux-type-label);
   font-weight: 600;
-  color: var(--oc-fg, inherit);
+  color: var(--oc-fg, var(--surface-foreground, inherit));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -112,13 +112,14 @@ ${MUX_SHARED_CSS}
 .mux-status-row-badges {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
 }
 
 .mux-status-cmd {
-  font-size: 0.72rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-meta);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -137,7 +138,7 @@ ${MUX_SHARED_CSS}
   gap: 6px;
   margin-top: 2px;
   padding-top: 8px;
-  border-top: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 45%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 45%, transparent);
 }
 
 .mux-status-drawer-head {
@@ -148,8 +149,8 @@ ${MUX_SHARED_CSS}
 }
 
 .mux-status-drawer-label {
-  font-size: 0.7rem;
-  color: var(--oc-muted, inherit);
+  font-size: var(--mux-type-micro);
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
 }
 
 .mux-status-drawer-tools {
@@ -167,19 +168,38 @@ ${MUX_SHARED_CSS}
 .mux-status-stdin-input {
   flex: 1 1 auto;
   min-width: 0;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: calc(var(--oc-radius, 9px) - 3px);
-  border: 1px solid color-mix(in srgb, var(--oc-border, currentColor) 70%, transparent);
-  background: var(--oc-bg, transparent);
-  color: var(--oc-fg, inherit);
+  height: calc(28rem / 14);
+  padding: 0 calc(8rem / 14);
+  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 3px));
+  border: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 70%, transparent);
+  background: var(--oc-sdk-field-bg, var(--oc-bg, var(--surface-background, transparent)));
+  color: var(--oc-elevated-fg, var(--surface-elevated-foreground, var(--oc-fg, var(--surface-foreground, inherit))));
   font-family: var(--oc-mono, var(--font-mono, monospace));
-  font-size: 0.75rem;
-  outline: none;
+  font-size: var(--mux-type-meta);
+  box-shadow: var(--oc-sdk-field-lift, none);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.mux-status-stdin-input::placeholder {
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
 }
 
 .mux-status-stdin-input:focus {
-  border-color: var(--oc-primary, currentColor);
+  border-color: var(--oc-primary, var(--primary, currentColor));
+}
+
+.mux-status-stdin-input:focus-visible {
+  outline: 2px solid var(--oc-focus, var(--interactive-focus-ring, var(--oc-primary, var(--primary, #3b82f6))));
+  outline-offset: 0;
+  border-color: var(--oc-primary, var(--primary, currentColor));
+}
+
+@media (pointer: coarse) {
+  .mux-status-stdin-input {
+    min-height: calc(36rem / 14);
+    height: calc(36rem / 14);
+    font-size: max(16px, 1rem);
+  }
 }
 `
 
@@ -198,12 +218,8 @@ const client = createMuxClient(host)
 const root = document.getElementById("root")
 
 if (root) {
-  injectStyle("oc-look", GUEST_UI_LOOK_CSS)
-  injectStyle("mux-status", STATUS_CSS)
-
   const app = document.createElement("div")
   app.className = "oc-sdk mux-status-app"
-  root.append(app)
 
   // 顶部状态概览栏
   const header = document.createElement("div")
@@ -233,6 +249,9 @@ if (root) {
       void poller.triggerNow()
     },
   })
+
+  injectStyle("mux-status", STATUS_CSS)
+  root.append(app)
 
   let bannerHandle: BannerHandle | null = null
   let emptyHandle: EmptyHandle | null = null
@@ -557,7 +576,8 @@ if (root) {
       nameEl.title = task.name
 
       rolePill.textContent = roleLabel(task.role)
-      statusPill.textContent = taskStatusLabel(task)
+      statusPill.textContent = taskShortStatusLabel(task)
+      statusPill.title = taskStatusLabel(task)
       statusPill.dataset.tone = meta.tone
 
       if (task.exitCode !== undefined && !isRunning) {
@@ -575,8 +595,8 @@ if (root) {
         restartPill.hidden = true
       }
 
-      cmdEl.textContent = [taskOwnership(task), taskCommandText(task)].filter(Boolean).join(" · ")
-      cmdEl.title = [task.sessionId && `session ${task.sessionId}`, taskCommandText(task)].filter(Boolean).join("\n")
+      cmdEl.textContent = [taskCommandText(task), taskOwnership(task)].filter(Boolean).join(" · ")
+      cmdEl.title = [taskCommandText(task), task.sessionId ? `session ${task.sessionId}` : taskOwnership(task)].filter(Boolean).join("\n")
 
       // 操作按钮按角色与状态精确展示
       const anyBusy =

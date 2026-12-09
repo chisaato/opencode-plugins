@@ -45,6 +45,10 @@ export function taskStatusLabel(task: ManagedTask): string {
   return task.shell ? "原命令已结束，当前为驻留 shell" : statusMeta(task.status).label
 }
 
+export function taskShortStatusLabel(task: Pick<ManagedTask, "status" | "shell">): string {
+  return task.shell ? "驻留 shell" : statusMeta(task.status).shortLabel
+}
+
 /** pane 可附加，或声明了日志文件时，仍可读取日志。 */
 export function canReadLogs(task: TaskView): boolean {
   return isAttachable(task) || Boolean(task.logPath)
