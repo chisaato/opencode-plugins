@@ -52,7 +52,11 @@ bun install
         // 可选：是否透传本机 BillionContext HTTP 代理到 agy acp（默认检测到即开启）
         "billionContext": true,
         // 可选：是否在检测到 AGY Hindsight hook 时通过影子 --gemini-dir 去重（默认 true）
-        "disableAgyHindsight": true
+        "disableAgyHindsight": true,
+        // 可选：是否通过影子 mcp_config.json 注入本地 OpenCode 子代理 MCP Bridge（默认 true）
+        "subagentBridge": true,
+        // 可选：AGY <-> OpenCode 子代理最大嵌套深度（默认 2，范围 1-5）
+        "maxSubagentDepth": 2
       }
     }
   ]
@@ -70,7 +74,7 @@ bun install
 
 四端入口共享同一份配置与账号状态：
 
-1. **OpenChamber 状态栏与面板**：配套扩展 [`@misakacloud/openchamber-agy-acp`](../openchamber-agy-acp/README.md) 在状态栏提供下拉秒切、侧栏 Status 卡片，以及包含存储路径与回填变量编辑的完整 Panel 页面。
+1. **OpenChamber 页面、状态栏与会话 Steps**：配套扩展 [`@misakacloud/openchamber-agy-acp`](../openchamber-agy-acp/README.md) 在左侧全局页面提供 **AGY 账号**管理（账号 CRUD、登录命令复制、存储路径与回填变量编辑），在状态栏与侧栏标题提供下拉秒切，并在右侧会话侧栏及扩展面板专注展示当前会话的 **AGY Steps** 进度。
 2. **OpenCode Web / OpenChamber 原生连接**：在 Provider Connections 中选择 `Antigravity (ACP)` 绑定/切换账号别名。
 3. **OpenCode TUI 与斜杠命令**：
    - TUI 模式下按 `Ctrl+P` 搜索 `Antigravity Accounts` 或输入 `/agy-account` 打开交互式管理弹窗（含「存储路径与环境变量设置」）；
@@ -92,6 +96,12 @@ bun run ./packages/opencode-agy-acp/src/cli.ts config env MY_VAR=~/val
   - OpenCode → 插件本地代理采用 `/__acp/` 前缀，避免被 OpenCode 侧 BillionContext 误拦截；同时自动合并末尾连续 `user` 消息。
   - 若检测到本机运行了真实 HTTP `BILLION_CONTEXT_PROXY`（非 `billion-context.inline`），插件会自动通过 `CLOUD_CODE_URL` / `--cloud_code_endpoint` 将 `agy acp` 的上游请求接入 BillionContext。
   - 若检测到目标账号 `.gemini/config/hooks.json` 挂载了 Hindsight hook，插件会按需生成只读影子 `--gemini-dir` 剥离其中的 Hindsight hook（不修改用户原 `~/.gemini`），保留全部登录态与 MCP 配置并避免双端重复检索记忆。
+- **影子配置 MCP Bridge（AGY 调度 OpenCode 子代理）**：
+  - 当 AGY 作为主会话或编排模型运行时，插件默认通过本地临时回环 TCP + stdio MCP (`opencode-subagent`)，以只读影子 `--gemini-dir/config/mcp_config.json` 的方式把 `opencode_list_agents` 与 `opencode_run_subagent` 注入当前 `agy acp` 会话，**不会修改用户真实的 `~/.gemini/config/mcp_config.json`，也不会影响日常独立使用 `agy` CLI / 桌面端**。
+  - 内置 `maxSubagentDepth` 嵌套深度限制（默认 `2`）和父会话取消/中断透传，子会话结束后临时影子目录与闲置子进程会快速回收清理。可通过 `"subagentBridge": false` 关闭。
+- **OpenCode 子代理选用 AGY 的动态目录与权限穿透注意**：
+  - 插件会按 OpenCode 会话动态跟踪真实工作目录（适配 git worktree 子代理与 `session.moved`），子代理会话优先按更短的空闲 TTL（默认 2 分钟）回收后台进程。
+  - **权限穿透注意事项**：当 OpenCode 的只读或受限子代理（如 `explore`、`plan` 等）配置了 `antigravity/*` 模型时，由于 `agy acp` 协议不允许外部禁用 AGY 的内置工具与系统提示词，ACP `requestPermission` 默认会放行 AGY 内部工具执行；因此 **AGY 内部的文件/命令工具会穿透 OpenCode 侧配置的只读权限限制**。如需严格强制只读/禁止写入，请为这类子代理指定原生 OpenCode 模型（如 Claude/DeepSeek/OpenAI 等）。
 - **模型与思考等级**：后台探测 `agy` 支持的模型列表及 `thought_level`（映射为 OpenCode variants）；Orchestrator 系列模型在 `agy acp` 协议层不提供 `thought_level`，因此保留默认不传思考等级。
 - **工具与权限（原型边界）**：由于 `agy acp` 不允许禁用内置提示词与原生工具，当前原型中工具调用由 `agy` 内部执行，ACP `requestPermission` 默认自动放行 `allow_once`。
 

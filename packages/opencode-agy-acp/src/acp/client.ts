@@ -33,11 +33,12 @@ import {
   readSelectCurrentValue,
   supportsAppendSystemPrompt,
   type AgyPromptCallbacks,
+  type AgyToolCallEvent,
   type AgyTurnUsage,
   type DiscoveredAgyModel,
 } from "./protocol.ts";
 
-export type { AgyPromptCallbacks, AgyTurnUsage, DiscoveredAgyModel };
+export type { AgyPromptCallbacks, AgyToolCallEvent, AgyTurnUsage, DiscoveredAgyModel };
 
 export interface AgyAcpClientOptions {
   command?: string;
@@ -173,6 +174,8 @@ export class AgyAcpClient {
       Number.isFinite(update.used) &&
       update.used >= 0
     ) {
+      const size = (update as { size?: unknown }).size;
+      log.debug("[opencode-agy-acp] usage_update", { used: update.used, size });
       this.latestContextUsed = Math.round(update.used);
       return;
     }
@@ -188,19 +191,37 @@ export class AgyAcpClient {
         if (update.content.type === "text") cb.onThoughtChunk?.(update.content.text);
         break;
       case "tool_call":
-        if (!RELAYED_SUBAGENT_TOOL_CALL_RE.test(update.toolCallId)) {
-          cb.onToolCall?.(update.toolCallId, update.title, update.status);
-        }
+      case "tool_call_update": {
+        if (RELAYED_SUBAGENT_TOOL_CALL_RE.test(update.toolCallId)) break;
+        const ext = update as {
+          toolCallId: string;
+          name?: unknown;
+          kind?: unknown;
+          title?: unknown;
+          status?: unknown;
+          rawInput?: unknown;
+          rawOutput?: unknown;
+          content?: unknown;
+          locations?: unknown;
+        };
+        const title = typeof ext.title === "string" ? ext.title : undefined;
+        const status = typeof ext.status === "string" ? ext.status : undefined;
+        const toolEvent: AgyToolCallEvent = {
+          id: update.toolCallId,
+          name: typeof ext.name === "string" ? ext.name : undefined,
+          kind: typeof ext.kind === "string" ? ext.kind : undefined,
+          title,
+          status,
+          rawInput: ext.rawInput,
+          rawOutput: ext.rawOutput,
+          content: ext.content,
+          locations: ext.locations,
+          isUpdate: update.sessionUpdate === "tool_call_update",
+        };
+        cb.onToolCallEvent?.(toolEvent);
+        cb.onToolCall?.(update.toolCallId, title ?? update.toolCallId, status);
         break;
-      case "tool_call_update":
-        if (!RELAYED_SUBAGENT_TOOL_CALL_RE.test(update.toolCallId)) {
-          cb.onToolCall?.(
-            update.toolCallId,
-            update.title ?? update.toolCallId,
-            update.status ?? undefined,
-          );
-        }
-        break;
+      }
       default:
         break;
     }
@@ -381,6 +402,11 @@ export class AgyAcpClient {
         if (execError) throw new Error(execError);
       }
       const contextUsed = this.latestContextUsed;
+      log.debug("[opencode-agy-acp] prompt_usage", {
+        raw: res.usage,
+        contextUsed,
+        stopReason: res.stopReason,
+      });
       const usage: AgyTurnUsage | undefined = res.usage
         ? {
             inputTokens: res.usage.inputTokens,

@@ -8,7 +8,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./tui": "./src/tui.ts",
-    "./accounts": "./src/accounts/index.ts"
+    "./accounts": "./src/accounts/index.ts",
+    "./steps": "./src/steps/index.ts"
   },
   "bin": {
     "agy-account": "./src/cli.ts"
@@ -20,6 +21,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "build": "bun scripts/build.ts",
     "test": "bunx vitest run"
   },
   "keywords": [

@@ -26,10 +26,24 @@ export interface AgyTurnUsage {
   contextUsedTokens?: number;
 }
 
+export interface AgyToolCallEvent {
+  id: string;
+  name?: string;
+  kind?: string;
+  title?: string;
+  status?: string;
+  rawInput?: unknown;
+  rawOutput?: unknown;
+  content?: unknown;
+  locations?: unknown;
+  isUpdate: boolean;
+}
+
 export interface AgyPromptCallbacks {
   onTextChunk?: (text: string) => void;
   onThoughtChunk?: (text: string) => void;
   onToolCall?: (id: string, title: string, status?: string) => void;
+  onToolCallEvent?: (event: AgyToolCallEvent) => void;
 }
 
 export function extractExecutorError(text: string): string | undefined {

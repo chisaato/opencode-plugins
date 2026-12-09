@@ -1,12 +1,15 @@
 export const PROVIDER_ID = "antigravity";
 export const PROVIDER_NAME = "Antigravity (ACP)";
 export const OPENAI_COMPATIBLE_PACKAGE = "@opencode/ai/providers/openai-compatible";
+export const AGY_AISDK_PACKAGE_NAME = "@misakacloud/opencode-agy-acp";
+export const AGY_AISDK_PACKAGE = `aisdk:${AGY_AISDK_PACKAGE_NAME}`;
 
 export const SESSION_HEADER = "x-opencode-agy-session";
 export const DIRECTORY_HEADER = "x-opencode-agy-directory";
 export const KIND_HEADER = "x-opencode-agy-kind";
 export const THOUGHT_LEVEL_HEADER = "x-opencode-agy-thought-level";
 export const ACCOUNT_HEADER = "x-agy-account-id";
+export const CHILD_SESSION_HEADER = "x-opencode-agy-child-session";
 
 export const MIN_AGY_VERSION = [1, 5, 1] as const;
 export const MIN_AGY_VERSION_LABEL = "1.5.1";

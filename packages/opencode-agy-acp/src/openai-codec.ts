@@ -1,6 +1,7 @@
 import type http from "node:http";
 import type { ContentBlock } from "@agentclientprotocol/sdk";
 import type { AgyTurnUsage } from "./acp/protocol.ts";
+import { normalizeAgyUsage } from "./usage.ts";
 
 export interface OpenAIMessagePart {
   type?: string;
@@ -33,51 +34,25 @@ export interface OpenAIUsage {
 }
 
 export function toOpenAIUsage(usage: AgyTurnUsage | undefined): OpenAIUsage | undefined {
-  if (!usage) return undefined;
-  const cachedRead = Math.max(0, usage.cachedReadTokens ?? 0);
-  const cachedWrite = Math.max(0, usage.cachedWriteTokens ?? 0);
-  const outputTokens = Math.max(0, usage.outputTokens ?? 0);
-  const thoughtTokens = Math.max(0, usage.thoughtTokens ?? 0);
-
-  // 若 inputTokens 小于缓存总量，说明 ACP 的 inputTokens 仅计非缓存输入，需加回以匹配 OpenAI prompt_tokens 总口径
-  const rawInput = Math.max(0, usage.inputTokens ?? 0);
-  const rawPromptTokens =
-    rawInput < cachedRead + cachedWrite ? rawInput + cachedRead + cachedWrite : rawInput;
-
-  let promptTokens = rawPromptTokens;
-  let scaledCachedRead = cachedRead;
-  let scaledCachedWrite = cachedWrite;
-
-  // 若存在单次窗口实时占用 usage_update.used，且各内部 step 累加已超过当前窗口，收敛回真实窗口大小
-  if (
-    typeof usage.contextUsedTokens === "number" &&
-    Number.isFinite(usage.contextUsedTokens) &&
-    usage.contextUsedTokens > 0 &&
-    rawPromptTokens > usage.contextUsedTokens
-  ) {
-    promptTokens = Math.round(usage.contextUsedTokens);
-    const scale = rawPromptTokens > 0 ? promptTokens / rawPromptTokens : 1;
-    scaledCachedRead = Math.min(promptTokens, Math.round(cachedRead * scale));
-    scaledCachedWrite = Math.min(
-      Math.max(0, promptTokens - scaledCachedRead),
-      Math.round(cachedWrite * scale),
-    );
-  }
+  const normalized = normalizeAgyUsage(usage);
+  if (!normalized) return undefined;
 
   return {
-    prompt_tokens: promptTokens,
-    completion_tokens: outputTokens,
-    total_tokens: promptTokens + outputTokens,
-    ...(scaledCachedRead > 0 || scaledCachedWrite > 0
+    prompt_tokens: normalized.promptTokens,
+    completion_tokens: normalized.outputTokens,
+    total_tokens: normalized.promptTokens + normalized.outputTokens,
+    ...(normalized.cachedReadTokens > 0 || normalized.cachedWriteTokens > 0
       ? {
           prompt_tokens_details: {
-            ...(scaledCachedRead > 0 ? { cached_tokens: scaledCachedRead } : {}),
-            ...(scaledCachedWrite > 0 ? { cache_write_tokens: scaledCachedWrite } : {}),
+            ...(normalized.cachedReadTokens > 0 ? { cached_tokens: normalized.cachedReadTokens } : {}),
+            ...(normalized.cachedWriteTokens > 0
+              ? { cache_write_tokens: normalized.cachedWriteTokens }
+              : {}),
           },
         }
       : {}),
-    ...(thoughtTokens > 0
-      ? { completion_tokens_details: { reasoning_tokens: thoughtTokens } }
+    ...(normalized.reasoningTokens > 0
+      ? { completion_tokens_details: { reasoning_tokens: normalized.reasoningTokens } }
       : {}),
   };
 }

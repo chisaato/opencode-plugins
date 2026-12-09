@@ -18,7 +18,7 @@ import { AgyAcpClient } from "../src/acp/client.ts";
 import { AgySessionBindingStore } from "../src/acp/session-map.ts";
 import { prepareShadowGeminiDir, stripHindsightHooks } from "../src/acp/shadow-gemini.ts";
 import { buildAgyProviderModels, DEFAULT_AGY_CONTEXT_LIMIT } from "../src/models.ts";
-import { extractPromptPayload } from "../src/openai-codec.ts";
+import { extractPromptPayload, toOpenAIUsage } from "../src/openai-codec.ts";
 
 const tempDirs: string[] = [];
 
@@ -192,6 +192,18 @@ describe("AgySessionBindingStore & AgyAcpClient loadSession", () => {
 
     const result = await client.prompt([{ type: "text", text: "hi" }], { callbacks: {} });
     expect(result.usage?.contextUsedTokens).toBe(95234);
+
+    // 验证当 rawInput >= cachedRead 且 totalTokens = input + cachedRead + output 时也能正确按非缓存输入识别并收敛
+    const normalized = toOpenAIUsage({
+      inputTokens: 24099,
+      cachedReadTokens: 18695,
+      outputTokens: 568,
+      thoughtTokens: 263,
+      totalTokens: 43362,
+      contextUsedTokens: 22107,
+    });
+    expect(normalized?.prompt_tokens).toBe(22107);
+    expect(normalized?.completion_tokens).toBe(568);
   });
 });
 
