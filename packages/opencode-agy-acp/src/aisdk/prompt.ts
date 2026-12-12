@@ -113,6 +113,75 @@ function formatPriorHistory(prompt: V3Prompt, endExclusive: number): string | un
   ].join("\n");
 }
 
+const CODE_MODE_HEADING_RE = /^(#{1,3})\s+Code Mode(?:\s|$)/;
+const MARKDOWN_HEADING_RE = /^(#{1,6})\s+\S/;
+const EXECUTE_MENTION_RE = /\bexecute\b/;
+
+/**
+ * Remove `# Code Mode` / `## Code Mode` / `### Code Mode` sections that advertise
+ * an unavailable `execute` tool, leaving ordinary prose mentions intact.
+ */
+export function stripUnavailableCodeModeSection(text: string): string {
+  if (!text) return text;
+  const lines = text.split(/\r?\n/);
+  const kept: string[] = [];
+  let changed = false;
+
+  for (let i = 0; i < lines.length; ) {
+    const headingMatch = CODE_MODE_HEADING_RE.exec(lines[i]!);
+    if (!headingMatch) {
+      kept.push(lines[i]!);
+      i += 1;
+      continue;
+    }
+
+    const level = headingMatch[1]!.length;
+    let end = i + 1;
+    let fence: string | null = null;
+    while (end < lines.length) {
+      const line = lines[end]!;
+      const fenceMatch = /^(\s*)(`{3,}|~{3,})/.exec(line);
+      if (fenceMatch) {
+        const marker = fenceMatch[2]![0]!;
+        if (!fence) {
+          fence = marker;
+        } else if (fence === marker) {
+          fence = null;
+        }
+      } else if (!fence) {
+        const nextHeading = MARKDOWN_HEADING_RE.exec(line);
+        if (nextHeading && nextHeading[1]!.length <= level) break;
+      }
+      end += 1;
+    }
+
+    const body = lines.slice(i + 1, end).join("\n");
+    if (EXECUTE_MENTION_RE.test(body)) {
+      changed = true;
+      // Collapse trailing blank lines before the removed section
+      while (kept.length > 0 && kept[kept.length - 1]!.trim() === "") {
+        kept.pop();
+      }
+      // Skip leading blank lines after the removed section when something precedes it
+      while (end < lines.length && lines[end]!.trim() === "" && kept.length > 0) {
+        end += 1;
+      }
+      if (kept.length > 0 && end < lines.length) {
+        kept.push("");
+      }
+      i = end;
+      continue;
+    }
+
+    for (let j = i; j < end; j += 1) {
+      kept.push(lines[j]!);
+    }
+    i = end;
+  }
+
+  return changed ? kept.join("\n").trim() : text;
+}
+
 export function extractAgyPromptFromV3(prompt: V3Prompt | undefined): {
   systemPrompt?: string;
   userBlocks: ContentBlock[];
@@ -128,7 +197,7 @@ export function extractAgyPromptFromV3(prompt: V3Prompt | undefined): {
   for (let i = 0; i < prompt.length; i++) {
     const msg = prompt[i]!;
     if (msg.role === "system") {
-      const text = msg.content.trim();
+      const text = stripUnavailableCodeModeSection(msg.content).trim();
       if (text) systemParts.push(text);
     } else if (msg.role === "assistant") {
       lastAssistantIndex = i;

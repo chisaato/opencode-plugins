@@ -23,13 +23,20 @@ import {
 import { AgySessionBindingStore } from "./acp/session-map.ts";
 import { QuestionToolBridge } from "./acp/question-bridge.ts";
 import { SessionTracker } from "./acp/session-tracker.ts";
-import { dispatchSteer, maskDeliveredSteers, STEER_METADATA, type SteerDelivery } from "./acp/steer.ts";
+import {
+  dispatchSteer,
+  failPendingSteers,
+  maskDeliveredSteers,
+  STEER_METADATA,
+  type SteerDelivery,
+} from "./acp/steer.ts";
 import {
   prepareShadowGeminiDir,
   removeShadowGeminiDir,
 } from "./acp/shadow-gemini.ts";
 import { rewriteForeignHostedTools } from "./aisdk/history-compat.ts";
 import { AgyLanguageModel } from "./aisdk/language-model.ts";
+import { stripUnavailableCodeModeSection } from "./aisdk/prompt.ts";
 import { registerAccountCommand } from "./command.ts";
 import {
   ACCOUNT_HEADER,
@@ -56,6 +63,23 @@ import { AgyStepsStore } from "./steps/index.ts";
 type ProviderInfo = Provider.Info;
 
 const AUTH_METHOD_ID = "agy-cli";
+const EVENT_RECONNECT_BASE_MS = 500;
+const EVENT_RECONNECT_MAX_MS = 30_000;
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 function buildProviderInfo(): ProviderInfo {
   return {
@@ -278,14 +302,28 @@ export const AgyAcpPlugin: Plugin.Plugin = {
     const questionBridge = new QuestionToolBridge();
     const steerDeliveries = new Map<string, SteerDelivery>();
 
+    const abortController = new AbortController();
     let catalogRefreshGen = 0;
     let catalogRefreshChain: Promise<void> = Promise.resolve();
+    let activeCatalogProbe: { client: AgyAcpClient; cleanup?: () => void } | null = null;
+    const closeCatalogProbe = async (
+      probeEntry: { client: AgyAcpClient; cleanup?: () => void } | null,
+    ): Promise<void> => {
+      if (!probeEntry) return;
+      if (activeCatalogProbe === probeEntry) activeCatalogProbe = null;
+      await probeEntry.client.close().catch(() => {});
+      try {
+        probeEntry.cleanup?.();
+      } catch {
+        // ignore probe cleanup errors
+      }
+    };
     const refreshCatalog = (account: ResolvedAgyAccount): Promise<void> => {
       const gen = ++catalogRefreshGen;
       const run = async () => {
-        if (gen !== catalogRefreshGen) return;
+        if (abortController.signal.aborted || gen !== catalogRefreshGen) return;
         const check = await detectAgyCli();
-        if (gen !== catalogRefreshGen) return;
+        if (abortController.signal.aborted || gen !== catalogRefreshGen) return;
         if (!check.installed || !check.versionOk) {
           log.warn("[opencode-agy-acp]", check.diagnostic);
           return;
@@ -296,9 +334,12 @@ export const AgyAcpPlugin: Plugin.Plugin = {
           extraArgs: launch.extraArgs,
           extraEnv: launch.extraEnv,
         });
+        const probeEntry = { client: probe, cleanup: launch.cleanup };
+        activeCatalogProbe = probeEntry;
         try {
+          if (abortController.signal.aborted || gen !== catalogRefreshGen) return;
           const catalog = await probe.discoverCatalog();
-          if (gen !== catalogRefreshGen) return;
+          if (abortController.signal.aborted || gen !== catalogRefreshGen) return;
           if (probe.tier) {
             try {
               accountStore.recordQuotaTier(account.id, probe.tier);
@@ -315,8 +356,7 @@ export const AgyAcpPlugin: Plugin.Plugin = {
             err instanceof Error ? err.message : err,
           );
         } finally {
-          await probe.close();
-          launch.cleanup?.();
+          await closeCatalogProbe(probeEntry);
         }
       };
       const next = catalogRefreshChain.then(run, run);
@@ -354,6 +394,9 @@ export const AgyAcpPlugin: Plugin.Plugin = {
                 if (!isolated && accountStore.getConfig().syncUsageOnActiveSession) {
                   void maybeRefreshActiveAccountQuota(accountStore, account.id);
                 }
+              },
+              onTurnSettled: (sessionId) => {
+                failPendingSteers(steerDeliveries, sessionId);
               },
             }),
         };
@@ -426,6 +469,14 @@ export const AgyAcpPlugin: Plugin.Plugin = {
     await ctx.session.hook("context", (event) => {
       if (event.model.providerID !== PROVIDER_ID) return;
       event.messages = maskDeliveredSteers(event.messages, steerDeliveries);
+      if (!("execute" in event.tools)) {
+        event.system = event.system
+          .map((part) => ({
+            ...part,
+            text: stripUnavailableCodeModeSection(part.text),
+          }))
+          .filter((part) => part.text.trim().length > 0);
+      }
     });
 
     // 切换非 AGY 模型或运行辅助模型（title/compaction/generate）时，转写 AGY 托管工具记录避免协议下发报错
@@ -633,101 +684,111 @@ export const AgyAcpPlugin: Plugin.Plugin = {
     });
     void refreshCatalog(accountStore.getActiveAccount());
 
-    const abortController = new AbortController();
+    type PluginBusEvent = {
+      type?: string;
+      data?: {
+        sessionID?: string;
+        parentID?: string;
+        location?: { directory?: string };
+        metadata?: Record<string, unknown>;
+        integrationID?: string;
+        credentialID?: string | null;
+      };
+    };
+
+    const handlePluginEvent = async (e: PluginBusEvent): Promise<void> => {
+      if (e.type === "session.created" && e.data?.sessionID) {
+        sessionTracker.recordSessionInfo({
+          id: e.data.sessionID,
+          parentID: e.data.parentID,
+          directory: e.data.location?.directory,
+          metadata: e.data.metadata,
+        });
+        return;
+      }
+      if (e.type === "session.moved" && e.data?.sessionID && e.data.location?.directory) {
+        const nextDir = e.data.location.directory;
+        sessionTracker.recordMoved(e.data.sessionID, nextDir);
+        await pool.closeSession(e.data.sessionID, { keepCwd: nextDir });
+        return;
+      }
+      if (e.type === "session.deleted" && e.data?.sessionID) {
+        const sid = e.data.sessionID;
+        for (const id of steerDeliveries.keys()) {
+          if (id.startsWith(`${sid}:`)) steerDeliveries.delete(id);
+        }
+        questionBridge.cancelSession(sid);
+        sessionTracker.deleteSession(sid);
+        subagentBridge?.deleteSession(sid);
+        try {
+          stepsStore.deleteSession(sid);
+        } catch {
+          // ignore steps cleanup errors
+        }
+        await bindingStore.removeSession(sid);
+        await pool.closeSession(sid);
+        return;
+      }
+      if (
+        (e.type === "session.execution.interrupted" ||
+          e.type === "session.execution.failed") &&
+        e.data?.sessionID
+      ) {
+        const sid = e.data.sessionID;
+        questionBridge.cancelSession(sid);
+        failPendingSteers(steerDeliveries, sid);
+        void pool
+          .cancelSession(sid)
+          .catch((err) => log.debug("[opencode-agy-acp] cancelSession failed", err));
+        void subagentBridge
+          ?.interruptChildren(sid)
+          .catch((err) => log.debug("[opencode-agy-acp] interruptChildren failed", err));
+        return;
+      }
+      if (e.type === "permission.asked") return void questionBridge.onPermissionAsked(e.data);
+      if (e.type === "permission.replied") return void questionBridge.onPermissionReplied(e.data);
+      if (e.type === "session.tool.success") return void questionBridge.onToolSuccess(e.data);
+      if (e.type === "form.created") return void questionBridge.onFormCreated(e.data);
+      if (e.type === "form.cancelled") return void questionBridge.onFormCancelled(e.data);
+      if (e.type === "session.tool.failed") return void questionBridge.onToolFailed(e.data);
+      if (e.type === "credential.updated") {
+        void credentialSync
+          .handleCredentialUpdated()
+          .catch((err) => log.debug("[opencode-agy-acp] handleCredentialUpdated failed", err));
+        return;
+      }
+      if (e.type === "credential.switched" && e.data?.integrationID === PROVIDER_ID) {
+        const credentialID = e.data.credentialID;
+        void (async () => {
+          const conn = await ctx.integration.connection.active(PROVIDER_ID).catch(() => undefined);
+          const cred = conn
+            ? await ctx.integration.connection.resolve(conn).catch(() => undefined)
+            : undefined;
+          const fallbackAccountId = readAgyCredentialAccountId(cred);
+          await credentialSync.handleCredentialSwitched(credentialID, fallbackAccountId);
+        })().catch((err) => log.debug("[opencode-agy-acp] handleCredentialSwitched failed", err));
+      }
+    };
+
     void (async () => {
-      try {
-        for await (const event of ctx.event.subscribe({ signal: abortController.signal })) {
-          const e = event as {
-            type?: string;
-            data?: {
-              sessionID?: string;
-              parentID?: string;
-              location?: { directory?: string };
-              metadata?: Record<string, unknown>;
-              integrationID?: string;
-              credentialID?: string | null;
-            };
-          };
-          if (e.type === "session.created" && e.data?.sessionID) {
-            sessionTracker.recordSessionInfo({
-              id: e.data.sessionID,
-              parentID: e.data.parentID,
-              directory: e.data.location?.directory,
-              metadata: e.data.metadata,
-            });
-            continue;
+      let backoffMs = EVENT_RECONNECT_BASE_MS;
+      while (!abortController.signal.aborted) {
+        let receivedAny = false;
+        try {
+          for await (const event of ctx.event.subscribe({ signal: abortController.signal })) {
+            receivedAny = true;
+            backoffMs = EVENT_RECONNECT_BASE_MS;
+            await handlePluginEvent(event as PluginBusEvent);
           }
-          if (e.type === "session.moved" && e.data?.sessionID && e.data.location?.directory) {
-            const nextDir = e.data.location.directory;
-            sessionTracker.recordMoved(e.data.sessionID, nextDir);
-            await pool.closeSession(e.data.sessionID, { keepCwd: nextDir });
-            continue;
-          }
-          if (e.type === "session.deleted" && e.data?.sessionID) {
-            for (const id of steerDeliveries.keys()) {
-              if (id.startsWith(`${e.data.sessionID}:`)) steerDeliveries.delete(id);
-            }
-            sessionTracker.deleteSession(e.data.sessionID);
-            subagentBridge?.deleteSession(e.data.sessionID);
-            try {
-              stepsStore.deleteSession(e.data.sessionID);
-            } catch {
-              // ignore steps cleanup errors
-            }
-            await bindingStore.removeSession(e.data.sessionID);
-            await pool.closeSession(e.data.sessionID);
-            continue;
-          }
-          if (
-            (e.type === "session.execution.interrupted" ||
-              e.type === "session.execution.failed") &&
-            e.data?.sessionID
-          ) {
-            questionBridge.cancelSession(e.data.sessionID);
-            await pool.cancelSession(e.data.sessionID);
-            await subagentBridge?.interruptChildren(e.data.sessionID);
-            continue;
-          }
-          if (e.type === "permission.asked") {
-            questionBridge.onPermissionAsked(e.data);
-            continue;
-          }
-          if (e.type === "permission.replied") {
-            questionBridge.onPermissionReplied(e.data);
-            continue;
-          }
-          if (e.type === "session.tool.success") {
-            questionBridge.onToolSuccess(e.data);
-            continue;
-          }
-          if (e.type === "form.created") {
-            questionBridge.onFormCreated(e.data);
-            continue;
-          }
-          if (e.type === "form.cancelled") {
-            questionBridge.onFormCancelled(e.data);
-            continue;
-          }
-          if (e.type === "session.tool.failed") {
-            questionBridge.onToolFailed(e.data);
-            continue;
-          }
-          if (e.type === "credential.updated") {
-            await credentialSync.handleCredentialUpdated();
-            continue;
-          }
-          if (e.type === "credential.switched" && e.data?.integrationID === PROVIDER_ID) {
-            const conn = await ctx.integration.connection.active(PROVIDER_ID).catch(() => undefined);
-            const cred = conn
-              ? await ctx.integration.connection.resolve(conn).catch(() => undefined)
-              : undefined;
-            const fallbackAccountId = readAgyCredentialAccountId(cred);
-            await credentialSync.handleCredentialSwitched(e.data.credentialID, fallbackAccountId);
+        } catch (err) {
+          if (!abortController.signal.aborted) {
+            log.debug("[opencode-agy-acp] event subscription ended, reconnecting", err);
           }
         }
-      } catch (err) {
-        if (!abortController.signal.aborted) {
-          log.debug("[opencode-agy-acp] event subscription ended", err);
+        if (abortController.signal.aborted) break;
+        await sleepWithSignal(backoffMs, abortController.signal);
+        if (!receivedAny) {
+          backoffMs = Math.min(backoffMs * 2, EVENT_RECONNECT_MAX_MS);
         }
       }
     })();
@@ -740,6 +801,7 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       oidcManager.disposeAll();
       questionBridge.cancelAll();
       setDebugOverride(undefined);
+      await closeCatalogProbe(activeCatalogProbe);
       await subagentBridge?.close();
       await pool.closeAll();
     };

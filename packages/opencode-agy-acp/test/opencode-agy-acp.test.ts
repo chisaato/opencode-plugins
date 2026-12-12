@@ -14,7 +14,10 @@ import {
   parseSemverTriplet,
 } from "../src/detect.ts";
 import { isDebugEnabled, setDebugOverride } from "../src/log.ts";
-import { extractAgyPromptFromV3 } from "../src/aisdk/prompt.ts";
+import {
+  extractAgyPromptFromV3,
+  stripUnavailableCodeModeSection,
+} from "../src/aisdk/prompt.ts";
 import { normalizeAgyUsage } from "../src/usage.ts";
 
 describe("detect helpers", () => {
@@ -305,5 +308,152 @@ describe("V3 prompt & usage normalization", () => {
     expect(multiStep?.outputTokens).toBe(2616);
     expect(multiStep?.cachedReadTokens).toBeLessThanOrEqual(140_000);
     expect(multiStep?.cachedReadTokens).toBeGreaterThan(130_000);
+  });
+});
+
+describe("Code Mode prompt stripping", () => {
+  it("strips #/##/### Code Mode sections containing execute instructions and preserves prose", () => {
+    const input = [
+      "# System",
+      "You can mention Code Mode in prose without losing this line.",
+      "",
+      "## Code Mode",
+      "Call `execute` to run tools.",
+      "### Available Helpers",
+      "- foo.bar()",
+      "",
+      "## Other Tools",
+      "Keep this section.",
+    ].join("\n");
+
+    const once = stripUnavailableCodeModeSection(input);
+    expect(once).toBe([
+      "# System",
+      "You can mention Code Mode in prose without losing this line.",
+      "",
+      "## Other Tools",
+      "Keep this section.",
+    ].join("\n"));
+    expect(stripUnavailableCodeModeSection(once)).toBe(once);
+  });
+
+  it("keeps Code Mode headings that do not describe execute", () => {
+    const input = "## Code Mode\nGeneral notes without calling the tool.";
+    expect(stripUnavailableCodeModeSection(input)).toBe(input);
+  });
+
+  it("skips system messages that become blank after stripping in extractAgyPromptFromV3", () => {
+    const res = extractAgyPromptFromV3([
+      {
+        role: "system",
+        content: "### Code Mode\nUse `execute(code)` to invoke tools.",
+      },
+      {
+        role: "system",
+        content: "Keep me.",
+      },
+      {
+        role: "user",
+        content: [{ type: "text", text: "hi" }],
+      },
+    ]);
+    expect(res.systemPrompt).toBe("Keep me.");
+  });
+});
+
+describe("ACP client & pool resilience", () => {
+  it("falls back to newSession when loadSession times out", async () => {
+    const client = new AgyAcpClient("/tmp", { sessionTimeoutMs: 25 });
+    const newSession = vi.fn(async () => ({ sessionId: "fresh-sess", configOptions: [] }));
+    const loadSession = vi.fn(() => new Promise(() => {}));
+    const init = { agentCapabilities: { loadSession: true } };
+    const connection = { loadSession, newSession };
+
+    Object.assign(client, {
+      closed: false,
+      child: { exitCode: null, kill: vi.fn() },
+      initResponse: init,
+      connection,
+      persistedSessionId: "stale-sess",
+      start: vi.fn(async () => {
+        Object.assign(client, {
+          closed: false,
+          child: { exitCode: null, kill: vi.fn() },
+          initResponse: init,
+          connection,
+        });
+        return init;
+      }),
+    });
+
+    const res = await client.ensureSession();
+    expect(res).toEqual({ sessionId: "fresh-sess", isFreshSession: true });
+    expect(loadSession).toHaveBeenCalledTimes(1);
+    expect(newSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels and force-closes hung prompt after abort grace period", async () => {
+    const client = new AgyAcpClient("/tmp", { cancelGraceMs: 25 });
+    const cancel = vi.fn(async () => {});
+    const promptRpc = vi.fn(() => new Promise<never>(() => {}));
+
+    Object.assign(client, {
+      closed: false,
+      child: { exitCode: null, kill: vi.fn() },
+      initResponse: { agentCapabilities: {} },
+      activeSessionId: "sess-1",
+      connection: { cancel, prompt: promptRpc },
+    });
+
+    const closeSpy = vi.spyOn(client, "close").mockImplementation(async () => {
+      Object.assign(client, { closed: true });
+    });
+
+    const abort = new AbortController();
+    const pending = client.prompt([{ type: "text", text: "hello" }], {
+      callbacks: {},
+      abortSignal: abort.signal,
+    });
+
+    await vi.waitFor(() => expect(promptRpc).toHaveBeenCalledTimes(1));
+    abort.abort(new Error("user cancelled"));
+
+    await expect(pending).rejects.toThrow("user cancelled");
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes active ephemeral clients and runs cleanup on pool.closeAll()", async () => {
+    const cleanup = vi.fn();
+    const pool = new AgySessionPool({
+      prepareLaunch: () => ({ cleanup }),
+    });
+
+    let startedResolve!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+    let releaseResolve!: () => void;
+    const release = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+
+    let capturedCloseSpy: ReturnType<typeof vi.spyOn> | undefined;
+    const runPromise = pool.runInSession(undefined, "/repo", true, async (client) => {
+      capturedCloseSpy = vi.spyOn(client, "close").mockResolvedValue();
+      startedResolve();
+      await release;
+      return "done";
+    });
+
+    await started;
+    await pool.closeAll();
+
+    expect(capturedCloseSpy).toHaveBeenCalledTimes(1);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+
+    releaseResolve();
+    await expect(runPromise).resolves.toBe("done");
+    expect(cleanup).toHaveBeenCalledTimes(1);
   });
 });

@@ -54,12 +54,27 @@ export interface AgyAcpClientOptions {
   onSessionCreated?: (agySessionId: string) => Promise<void> | void;
   extraArgs?: string[];
   extraEnv?: Record<string, string>;
+  initTimeoutMs?: number;
+  sessionTimeoutMs?: number;
+  cancelGraceMs?: number;
+}
+
+const DEFAULT_INIT_TIMEOUT_MS = 20_000;
+const DEFAULT_SESSION_TIMEOUT_MS = 20_000;
+const DEFAULT_CANCEL_GRACE_MS = 3_000;
+
+class AcpTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AcpTimeoutError";
+  }
 }
 
 export class AgyAcpClient {
   private child: ChildProcessWithoutNullStreams | null = null;
   private connection: ClientSideConnection | null = null;
   private initResponse: InitializeResponse | null = null;
+  private startPromise: Promise<InitializeResponse> | null = null;
   private activeSessionId: string | null = null;
   private currentConfigOptions: readonly SessionConfigOption[] | null = null;
   private currentModel: string | null = null;
@@ -78,20 +93,23 @@ export class AgyAcpClient {
   private readonly onSessionCreated?: (agySessionId: string) => Promise<void> | void;
   private readonly extraArgs: string[];
   private readonly extraEnv?: Record<string, string>;
+  private readonly initTimeoutMs: number;
+  private readonly sessionTimeoutMs: number;
+  private readonly cancelGraceMs: number;
 
   constructor(cwd: string, optionsOrCommand: string | AgyAcpClientOptions = {}) {
     this.cwd = cwd;
-    if (typeof optionsOrCommand === "string") {
-      this.command = optionsOrCommand;
-      this.extraArgs = [];
-    } else {
-      this.command = optionsOrCommand.command ?? "agy";
-      this.account = optionsOrCommand.account;
-      this.persistedSessionId = optionsOrCommand.persistedSessionId;
-      this.onSessionCreated = optionsOrCommand.onSessionCreated;
-      this.extraArgs = optionsOrCommand.extraArgs ? [...optionsOrCommand.extraArgs] : [];
-      this.extraEnv = optionsOrCommand.extraEnv;
-    }
+    const options =
+      typeof optionsOrCommand === "string" ? { command: optionsOrCommand } : optionsOrCommand;
+    this.command = options.command ?? "agy";
+    this.account = options.account;
+    this.persistedSessionId = options.persistedSessionId;
+    this.onSessionCreated = options.onSessionCreated;
+    this.extraArgs = options.extraArgs ? [...options.extraArgs] : [];
+    this.extraEnv = options.extraEnv;
+    this.initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
+    this.sessionTimeoutMs = options.sessionTimeoutMs ?? DEFAULT_SESSION_TIMEOUT_MS;
+    this.cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
   }
 
   get isAlive(): boolean {
@@ -118,11 +136,93 @@ export class AgyAcpClient {
     }
   }
 
+  private raceWithTimeoutAndAbort<T>(
+    promise: Promise<T>,
+    options: {
+      timeoutMs?: number;
+      timeoutMessage: string;
+      abortSignal?: AbortSignal;
+      cancelGraceMs?: number;
+      onAbort?: () => void;
+      onGraceTimeout?: () => Promise<void> | void;
+    },
+  ): Promise<T> {
+    // Prevent unhandled rejections if a timeout/grace deadline settles before the underlying RPC rejects.
+    void promise.catch(() => {});
+
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      let timeoutTimer: NodeJS.Timeout | undefined;
+      let graceTimer: NodeJS.Timeout | undefined;
+
+      const cleanup = (): void => {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (graceTimer) clearTimeout(graceTimer);
+        options.abortSignal?.removeEventListener("abort", handleAbort);
+      };
+
+      const finishResolve = (value: T): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+
+      const finishReject = (err: unknown): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const handleAbort = (): void => {
+        if (settled || graceTimer) return;
+        options.onAbort?.();
+        const graceMs = options.cancelGraceMs ?? this.cancelGraceMs;
+        graceTimer = setTimeout(() => {
+          void Promise.resolve(options.onGraceTimeout?.()).finally(() => {
+            const reason = options.abortSignal?.reason;
+            finishReject(reason instanceof Error ? reason : new Error(options.timeoutMessage));
+          });
+        }, graceMs);
+      };
+
+      if (typeof options.timeoutMs === "number" && options.timeoutMs > 0) {
+        timeoutTimer = setTimeout(() => {
+          finishReject(new AcpTimeoutError(options.timeoutMessage));
+        }, options.timeoutMs);
+      }
+
+      if (options.abortSignal) {
+        if (options.abortSignal.aborted) {
+          handleAbort();
+        } else {
+          options.abortSignal.addEventListener("abort", handleAbort, { once: true });
+        }
+      }
+
+      promise.then(finishResolve, finishReject);
+    });
+  }
+
   async start(): Promise<InitializeResponse> {
     if (this.initResponse && this.isAlive) {
       return this.initResponse;
     }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
 
+    const task = this.startInternal().finally(() => {
+      if (this.startPromise === task) {
+        this.startPromise = null;
+      }
+    });
+    this.startPromise = task;
+    return task;
+  }
+
+  private async startInternal(): Promise<InitializeResponse> {
     const args = ["acp", "--stdio", ...this.extraArgs];
     const baseEnv = this.account?.env ?? process.env;
     const spawnEnv = this.extraEnv ? { ...baseEnv, ...this.extraEnv } : baseEnv;
@@ -150,6 +250,11 @@ export class AgyAcpClient {
       log.debug("[opencode-agy-acp:stderr]", text.trimEnd());
     });
 
+    child.on("error", (err) => {
+      log.debug("[opencode-agy-acp] child process error", err);
+      this.closed = true;
+    });
+
     child.on("exit", (code, signal) => {
       log.debug("[opencode-agy-acp] process exited", { code, signal });
       this.closed = true;
@@ -174,13 +279,24 @@ export class AgyAcpClient {
       },
     };
 
-    this.connection = new ClientSideConnection((_agent: Agent) => clientImpl, stream);
-    this.initResponse = await this.connection.initialize({
-      protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: { elicitation: { form: {} } },
-      clientInfo: { name: "opencode-agy-acp", version: "0.1.0" },
-    });
-    return this.initResponse;
+    try {
+      this.connection = new ClientSideConnection((_agent: Agent) => clientImpl, stream);
+      this.initResponse = await this.raceWithTimeoutAndAbort(
+        this.connection.initialize({
+          protocolVersion: PROTOCOL_VERSION,
+          clientCapabilities: { elicitation: { form: {} } },
+          clientInfo: { name: "opencode-agy-acp", version: "0.1.0" },
+        }),
+        {
+          timeoutMs: this.initTimeoutMs,
+          timeoutMessage: `AGY ACP initialize timed out after ${this.initTimeoutMs}ms`,
+        },
+      );
+      return this.initResponse;
+    } catch (err) {
+      await this.close();
+      throw err;
+    }
   }
 
   private handlePermission(params: RequestPermissionRequest): RequestPermissionResponse {
@@ -305,19 +421,28 @@ export class AgyAcpClient {
   async ensureSession(
     systemPrompt?: string,
   ): Promise<{ sessionId: string; isFreshSession: boolean }> {
-    const init = await this.start();
+    let init = await this.start();
     if (this.activeSessionId) {
       return { sessionId: this.activeSessionId, isFreshSession: false };
     }
 
-    const conn = this.requireConnection();
+    const withSessionTimeout = <T>(label: string, promise: Promise<T>): Promise<T> =>
+      this.raceWithTimeoutAndAbort(promise, {
+        timeoutMs: this.sessionTimeoutMs,
+        timeoutMessage: `AGY ACP ${label} timed out after ${this.sessionTimeoutMs}ms`,
+      });
+
+    let conn = this.requireConnection();
     if (this.persistedSessionId && init.agentCapabilities?.loadSession) {
       try {
-        const loaded = await conn.loadSession({
-          sessionId: this.persistedSessionId,
-          cwd: this.cwd,
-          mcpServers: [],
-        });
+        const loaded = await withSessionTimeout(
+          "loadSession",
+          conn.loadSession({
+            sessionId: this.persistedSessionId,
+            cwd: this.cwd,
+            mcpServers: [],
+          }),
+        );
         this.activeSessionId = this.persistedSessionId;
         this.currentConfigOptions = loaded.configOptions ?? null;
         this.currentModel = readSelectCurrentValue(this.currentConfigOptions, "model");
@@ -332,6 +457,12 @@ export class AgyAcpClient {
           this.persistedSessionId,
           err instanceof Error ? err.message : err,
         );
+        // If loadSession timed out, the underlying child may be wedged; respawn before newSession.
+        if (err instanceof AcpTimeoutError) {
+          await this.close();
+          init = await this.start();
+          conn = this.requireConnection();
+        }
       }
     }
 
@@ -342,11 +473,14 @@ export class AgyAcpClient {
 
     let created;
     try {
-      created = await conn.newSession({
-        cwd: this.cwd,
-        mcpServers: [],
-        ...(meta ? { _meta: meta } : {}),
-      });
+      created = await withSessionTimeout(
+        "newSession",
+        conn.newSession({
+          cwd: this.cwd,
+          mcpServers: [],
+          ...(meta ? { _meta: meta } : {}),
+        }),
+      );
     } catch (err) {
       if (this.account && isAuthRequiredError(err)) {
         const raw = err instanceof Error ? err.message : undefined;
@@ -432,7 +566,18 @@ export class AgyAcpClient {
     };
 
     try {
-      const res = await this.requireConnection().prompt({ sessionId, prompt: promptBlocks });
+      const res = await this.raceWithTimeoutAndAbort(
+        this.requireConnection().prompt({ sessionId, prompt: promptBlocks }),
+        {
+          timeoutMessage: "AGY ACP prompt aborted after cancel grace period",
+          abortSignal: options.abortSignal,
+          cancelGraceMs: this.cancelGraceMs,
+          onAbort: () => {
+            void this.cancel();
+          },
+          onGraceTimeout: () => this.close(),
+        },
+      );
       if (res.stopReason === "end_turn") {
         const execError = extractExecutorError(fullAssistantText);
         if (execError) throw new Error(execError);
@@ -494,6 +639,7 @@ export class AgyAcpClient {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.initResponse = null;
     this.activeCallbacks = null;
     this.activeSessionId = null;
     this.currentConfigOptions = null;
@@ -502,10 +648,11 @@ export class AgyAcpClient {
     this.connection = null;
     if (!child || child.exitCode !== null) return;
 
-    child.kill("SIGTERM");
+    child.kill?.("SIGTERM");
+    if (typeof child.once !== "function") return;
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
-        if (child.exitCode === null) child.kill("SIGKILL");
+        if (child.exitCode === null) child.kill?.("SIGKILL");
         resolve();
       }, 2000);
       child.once("exit", () => {

@@ -33,6 +33,7 @@ export interface AgyLanguageModelDeps {
     tier?: string;
     isolated: boolean;
   }) => void;
+  onTurnSettled?: (sessionId: string) => void;
 }
 
 function readHeader(
@@ -200,9 +201,14 @@ export class AgyLanguageModel {
         }
         options.abortSignal?.addEventListener("abort", onAbort, { once: true });
 
+        let settledNotified = false;
         const cleanup = (): void => {
           options.abortSignal?.removeEventListener("abort", onAbort);
           questionBridge.cancel(scope);
+          if (!settledNotified && !isolated && sessionID) {
+            settledNotified = true;
+            this.deps.onTurnSettled?.(sessionID);
+          }
         };
         const onCompleted = (): void => {
           this.deps.onActiveTurnCompleted?.({
@@ -241,7 +247,9 @@ export class AgyLanguageModel {
                   abortSignal: turnAbort.signal,
                 });
                 finishOnce(res.stopReason, res.usage);
-                onCompleted();
+                if (!cancelled && res.stopReason !== "cancelled") {
+                  onCompleted();
+                }
               } finally {
                 client.setElicitationHandler(null);
                 questionBridge.cancel(scope);

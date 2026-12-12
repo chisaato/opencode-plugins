@@ -47,10 +47,14 @@ export function dispatchSteer(
       return;
     }
     void response.then(
-      () => { delivery.state = "delivered"; },
+      () => {
+        if (delivery.state === "pending") delivery.state = "delivered";
+      },
       (error) => {
-        delivery.state = "failed";
-        onFailure(error);
+        if (delivery.state === "pending") {
+          delivery.state = "failed";
+          onFailure(error);
+        }
       },
     );
   } catch (error) {
@@ -90,4 +94,21 @@ export function maskDeliveredSteers<T extends {
     if (!delivery || delivery.state === "failed") result.push(message);
   }
   return result;
+}
+
+/** Converge unconfirmed pending steers to failed when a turn ends or cancels so they are not swallowed next turn. */
+export function failPendingSteers(
+  deliveries: Map<string, SteerDelivery>,
+  sessionID?: string,
+): number {
+  let count = 0;
+  const prefix = sessionID ? `${sessionID}:` : undefined;
+  for (const [key, entry] of deliveries.entries()) {
+    if (prefix && !key.startsWith(prefix)) continue;
+    if (entry.state === "pending") {
+      entry.state = "failed";
+      count += 1;
+    }
+  }
+  return count;
 }

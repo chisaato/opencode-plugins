@@ -3,7 +3,13 @@ import type { CreateElicitationRequest } from "@agentclientprotocol/sdk";
 import { QuestionToolBridge } from "../src/acp/question-bridge.ts";
 import { AgySessionPool } from "../src/acp/pool.ts";
 import { AgyAcpClient } from "../src/acp/client.ts";
-import { dispatchSteer, maskDeliveredSteers, STEER_METADATA, type SteerDelivery } from "../src/acp/steer.ts";
+import {
+  dispatchSteer,
+  failPendingSteers,
+  maskDeliveredSteers,
+  STEER_METADATA,
+  type SteerDelivery,
+} from "../src/acp/steer.ts";
 import { AgyLanguageModel, type AgyLanguageModelDeps } from "../src/aisdk/language-model.ts";
 import { extractAgyPromptFromV3 } from "../src/aisdk/prompt.ts";
 import { SESSION_HEADER } from "../src/constants.ts";
@@ -429,5 +435,81 @@ describe("provider turn lifecycle", () => {
     release.resolve();
     await runPromise;
     await pool.closeAll();
+  });
+
+  it("converges pending steers to failed on turn end/cancel and suppresses late delivery", async () => {
+    const deliveries = new Map<string, SteerDelivery>();
+    const late = deferred<void>();
+    dispatchSteer(
+      "s1:m1",
+      deliveries,
+      () => {},
+      () => late.promise,
+      () => {},
+    );
+    dispatchSteer(
+      "s2:m1",
+      deliveries,
+      () => {},
+      () => Promise.resolve(),
+      () => {},
+    );
+    await vi.waitFor(() => expect(deliveries.get("s2:m1")?.state).toBe("delivered"));
+
+    expect(failPendingSteers(deliveries, "s1")).toBe(1);
+    expect(deliveries.get("s1:m1")?.state).toBe("failed");
+
+    // Late resolution of an already-failed steer must not mark it delivered.
+    late.resolve();
+    await late.promise;
+    expect(deliveries.get("s1:m1")?.state).toBe("failed");
+
+    const messages = [
+      { role: "user", content: [{ type: "text", text: "steer" }], metadata: { [STEER_METADATA]: "s1:m1" } },
+    ];
+    expect(maskDeliveredSteers(messages, deliveries)).toEqual(messages);
+  });
+
+  it("skips onActiveTurnCompleted when cancelled or stopReason is cancelled, and notifies onTurnSettled", async () => {
+    const onActiveTurnCompleted = vi.fn();
+    const onTurnSettled = vi.fn();
+    const bridge = new QuestionToolBridge();
+    const account = {
+      id: "default",
+      label: "Default",
+      isDefault: true,
+      home: "/tmp",
+      env: {},
+      loginCommand: "agy acp --login",
+    };
+
+    const makeModel = (stopReason: string) => {
+      const client = {
+        setElicitationHandler: vi.fn(),
+        prompt: vi.fn(async () => ({ stopReason })),
+        cancel: vi.fn(async () => {}),
+      };
+      const pool = {
+        runInSession: vi.fn(async (_s, _d, _i, fn: (c: typeof client) => Promise<unknown>) =>
+          fn(client),
+        ),
+      };
+      return new AgyLanguageModel("gemini-4-hydrogen", {
+        pool: pool as unknown as AgySessionPool,
+        accountStore: { resolveAccount: () => account } as unknown as AgyLanguageModelDeps["accountStore"],
+        defaultDirectory: "/repo",
+        questionBridge: bridge,
+        onActiveTurnCompleted,
+        onTurnSettled,
+      });
+    };
+
+    await makeModel("cancelled").doGenerate({ prompt: userPrompt, headers: { [SESSION_HEADER]: "s-cancel" } });
+    expect(onActiveTurnCompleted).not.toHaveBeenCalled();
+    expect(onTurnSettled).toHaveBeenCalledWith("s-cancel");
+
+    await makeModel("end_turn").doGenerate({ prompt: userPrompt, headers: { [SESSION_HEADER]: "s-ok" } });
+    expect(onActiveTurnCompleted).toHaveBeenCalledTimes(1);
+    expect(onTurnSettled).toHaveBeenCalledWith("s-ok");
   });
 });

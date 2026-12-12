@@ -29,13 +29,16 @@ export interface AgySessionPoolOptions {
   reaperIntervalMs?: number;
 }
 
-interface PoolEntry {
+interface DisposableClient {
   client: AgyAcpClient;
+  cleanup?: () => void;
+}
+
+interface PoolEntry extends DisposableClient {
   lastUsedAt: number;
   chain: Promise<void>;
   isChildSession: boolean;
   activeCount: number;
-  cleanup?: () => void;
 }
 
 const DEFAULT_SESSION_IDLE_TTL_MS = 30 * 60_000;
@@ -46,6 +49,7 @@ export class AgySessionPool {
   // 按 accountId -> sessionID -> cwd 三层隔离进程，确保切号后不复用旧账号的常驻子进程
   private readonly sessions = new Map<string, Map<string, Map<string, PoolEntry>>>();
   private readonly pendingCreations = new Map<string, Promise<PoolEntry>>();
+  private readonly activeEphemerals = new Set<DisposableClient>();
   private readonly inFlightDisposals = new Set<Promise<void>>();
   private reaper: NodeJS.Timeout | null = null;
   private closed = false;
@@ -110,7 +114,7 @@ export class AgySessionPool {
     this.reaper.unref?.();
   }
 
-  private disposeEntry(entry: PoolEntry): Promise<void> {
+  private disposeEntry(entry: DisposableClient): Promise<void> {
     const task = (async () => {
       try {
         await entry.client.close();
@@ -254,6 +258,9 @@ export class AgySessionPool {
     const isChildSession = options.isChildSession ?? false;
 
     if (isolated || !sessionKey) {
+      if (this.closed) {
+        throw new Error("AgySessionPool is closed");
+      }
       const launch =
         this.prepareLaunch?.(account, {
           sessionKey,
@@ -267,14 +274,16 @@ export class AgySessionPool {
         extraArgs: launch.extraArgs,
         extraEnv: launch.extraEnv,
       });
+      const ephemeralEntry: DisposableClient = {
+        client: ephemeral,
+        cleanup: launch.cleanup,
+      };
+      this.activeEphemerals.add(ephemeralEntry);
       try {
         return await fn(ephemeral);
       } finally {
-        await ephemeral.close();
-        try {
-          launch.cleanup?.();
-        } catch (err) {
-          log.debug("[opencode-agy-acp] ephemeral cleanup error", err);
+        if (this.activeEphemerals.delete(ephemeralEntry)) {
+          await this.disposeEntry(ephemeralEntry);
         }
       }
     }
@@ -403,6 +412,10 @@ export class AgySessionPool {
       await Promise.allSettled(pending);
     }
     const closing: Promise<void>[] = [...this.inFlightDisposals];
+    for (const ephemeral of this.activeEphemerals) {
+      closing.push(this.disposeEntry(ephemeral));
+    }
+    this.activeEphemerals.clear();
     for (const bySession of this.sessions.values()) {
       for (const byCwd of bySession.values()) {
         for (const entry of byCwd.values()) {
