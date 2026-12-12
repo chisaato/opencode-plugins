@@ -19,6 +19,7 @@ const entries: Entry[] = [
 ]
 if (!flags.includes("--service-only")) {
   entries.push(
+    { source: "page/main.ts", output: "page/main.js", target: "browser" },
     { source: "panel/main.ts", output: "panel/main.js", target: "browser", optional: true },
     { source: "status/main.ts", output: "status/main.js", target: "browser", optional: true },
     { source: "../mux/src/index.ts", output: "opencode-plugin/index.js", target: "node", optional: true },

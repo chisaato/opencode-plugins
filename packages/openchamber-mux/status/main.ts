@@ -23,8 +23,8 @@ ${MUX_SHARED_CSS}
 .mux-status-app {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 4px 2px;
+  gap: 6px;
+  padding: 2px 0;
   min-width: 0;
 }
 
@@ -32,63 +32,75 @@ ${MUX_SHARED_CSS}
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  min-height: 24px;
+  gap: 6px;
+  min-height: 22px;
 }
 
 .mux-status-summary {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px 8px;
   min-width: 0;
+  font-size: var(--mux-type-micro);
+  line-height: 1.35;
+}
+
+.mux-status-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
+}
+
+.mux-status-stat[data-tone="info"] {
+  color: var(--oc-info-text, var(--info-text, var(--oc-info, var(--status-info, inherit))));
+}
+
+.mux-status-stat[data-tone="error"] {
+  color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, inherit))));
 }
 
 .mux-status-backend {
   font-size: var(--mux-type-micro);
   color: var(--oc-muted, var(--surface-muted-foreground, inherit));
+  opacity: 0.85;
 }
 
 .mux-status-header-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   flex: 0 0 auto;
 }
 
 .mux-status-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 0;
 }
 
 .mux-status-row {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: max(0px, calc(var(--oc-radius, var(--radius, 9px)) - 2px));
-  border: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 60%, transparent);
-  background: color-mix(in srgb, var(--oc-elevated, var(--surface-elevated, transparent)) 72%, transparent);
-  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+  gap: 4px;
+  padding: 7px 2px;
+  background: transparent;
+  transition: background 140ms ease;
 }
 
-.mux-status-row[data-status="running"] {
-  box-shadow: inset 3px 0 0 0 var(--oc-info, var(--status-info, #3b82f6));
-}
-
-.mux-status-row[data-status="failed"] {
-  box-shadow: inset 3px 0 0 0 var(--oc-error, var(--status-error, #ef4444));
-  background: color-mix(in srgb, var(--oc-error, var(--status-error, #ef4444)) 5%, var(--oc-elevated, var(--surface-elevated, transparent)));
+.mux-status-row + .mux-status-row {
+  border-top: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 32%, transparent);
 }
 
 .mux-status-row-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 4px 6px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -96,8 +108,8 @@ ${MUX_SHARED_CSS}
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: min(100%, calc(88rem / 14));
-  flex: 1 1 calc(104rem / 14);
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .mux-status-name {
@@ -109,16 +121,62 @@ ${MUX_SHARED_CSS}
   white-space: nowrap;
 }
 
-.mux-status-row-badges {
-  display: flex;
+.mux-status-row-meta {
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 4px;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
+  font-size: var(--mux-type-micro);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.mux-status-state {
+  font-weight: 500;
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
+}
+
+.mux-status-state[data-tone="info"] {
+  color: var(--oc-info-text, var(--info-text, var(--oc-info, var(--status-info, inherit))));
+}
+
+.mux-status-state[data-tone="success"] {
+  color: var(--oc-success-text, var(--success-text, var(--oc-success, var(--status-success, inherit))));
+}
+
+.mux-status-state[data-tone="warning"] {
+  color: var(--oc-warning-text, var(--warning-text, var(--oc-warning, var(--status-warning, inherit))));
+}
+
+.mux-status-state[data-tone="error"] {
+  color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, inherit))));
+}
+
+.mux-status-meta-sep {
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
+  opacity: 0.5;
+}
+
+.mux-status-exit {
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
+}
+
+.mux-status-exit[data-tone="success"] {
+  color: var(--oc-success-text, var(--success-text, var(--oc-success, var(--status-success, inherit))));
+}
+
+.mux-status-exit[data-tone="error"] {
+  color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, inherit))));
+}
+
+.mux-status-restart {
+  color: var(--oc-muted, var(--surface-muted-foreground, inherit));
 }
 
 .mux-status-cmd {
-  font-size: var(--mux-type-meta);
+  padding-left: 13px;
+  font-size: var(--mux-type-micro);
+  line-height: 1.4;
   color: var(--oc-muted, var(--surface-muted-foreground, inherit));
   overflow: hidden;
   text-overflow: ellipsis;
@@ -129,16 +187,32 @@ ${MUX_SHARED_CSS}
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 2px;
+  padding-left: 7px;
+}
+
+.mux-status-actions .oc-sdk-btn[data-size="xs"] {
+  min-height: calc(22rem / 14);
+  height: calc(22rem / 14);
+  padding: 0 calc(6rem / 14);
+}
+
+.mux-status-actions > [data-action-tone="primary"] .oc-sdk-btn {
+  color: var(--oc-primary-text, var(--primary-text, var(--oc-primary, var(--primary, inherit))));
+}
+
+.mux-status-actions > [data-action-tone="danger"] .oc-sdk-btn {
+  color: var(--oc-error-text, var(--error-text, var(--oc-error, var(--status-error, inherit))));
 }
 
 .mux-status-drawer {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin-top: 2px;
-  padding-top: 8px;
-  border-top: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 45%, transparent);
+  margin-top: 4px;
+  margin-left: 13px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--oc-border, var(--interactive-border, currentColor)) 32%, transparent);
 }
 
 .mux-status-drawer-head {
@@ -258,6 +332,8 @@ if (root) {
 
   // 应用状态
   let currentDirectory: string | null = null
+  let currentSessionId: string | null = null
+  let contextVersion = 0
   let backend: MuxBackend | null | undefined = undefined
   let tasks: TaskView[] = []
   let initialLoading = true
@@ -328,17 +404,23 @@ if (root) {
   }
 
   async function fetchLogsForExpanded(taskId: string): Promise<void> {
+    const version = contextVersion
+    if (!tasks.some((task) => task.id === taskId)) return
     logLoadingId = taskId
     try {
       const res = await client.getLogs(taskId, LOG_LINES)
+      if (version !== contextVersion) return
       logTextById.set(taskId, res.tail)
       logErrorById.delete(taskId)
     } catch (error) {
+      if (version !== contextVersion) return
       const formatted = formatClientError(error)
       logErrorById.set(taskId, formatted.detail)
     } finally {
-      if (logLoadingId === taskId) logLoadingId = null
-      render()
+      if (version === contextVersion) {
+        if (logLoadingId === taskId) logLoadingId = null
+        render()
+      }
     }
   }
 
@@ -374,19 +456,23 @@ if (root) {
     nameEl.className = "mux-status-name"
     titleWrap.append(dot, nameEl)
 
-    const badgesWrap = document.createElement("div")
-    badgesWrap.className = "mux-status-row-badges"
-    const rolePill = document.createElement("span")
-    rolePill.className = "mux-pill"
-    const statusPill = document.createElement("span")
-    statusPill.className = "mux-pill"
-    const exitPill = document.createElement("span")
-    exitPill.className = "mux-pill mux-mono mux-num"
-    const restartPill = document.createElement("span")
-    restartPill.className = "mux-pill mux-num"
-    badgesWrap.append(rolePill, statusPill, exitPill, restartPill)
+    const metaWrap = document.createElement("div")
+    metaWrap.className = "mux-status-row-meta"
+    const stateEl = document.createElement("span")
+    stateEl.className = "mux-status-state"
+    const exitSep = document.createElement("span")
+    exitSep.className = "mux-status-meta-sep"
+    exitSep.textContent = "·"
+    const exitEl = document.createElement("span")
+    exitEl.className = "mux-status-exit mux-mono mux-num"
+    const restartSep = document.createElement("span")
+    restartSep.className = "mux-status-meta-sep"
+    restartSep.textContent = "·"
+    const restartEl = document.createElement("span")
+    restartEl.className = "mux-status-restart mux-num"
+    metaWrap.append(stateEl, exitSep, exitEl, restartSep, restartEl)
 
-    top.append(titleWrap, badgesWrap)
+    top.append(titleWrap, metaWrap)
 
     const cmdEl = document.createElement("div")
     cmdEl.className = "mux-status-cmd mux-mono"
@@ -396,7 +482,7 @@ if (root) {
 
     const primaryBtn = mountButton(actionsEl, {
       label: "重试",
-      variant: "outline",
+      variant: "ghost",
       size: "xs",
       onClick: () => {
         if (task.status === "running" && task.role === "service") {
@@ -417,7 +503,7 @@ if (root) {
 
     const stopBtn = mountButton(actionsEl, {
       label: "停止",
-      variant: "outline",
+      variant: "ghost",
       size: "xs",
       onClick: () => {
         void runTaskAction(`${task.id}:stop`, async () => {
@@ -435,7 +521,7 @@ if (root) {
 
     const forceStopBtn = mountButton(actionsEl, {
       label: "强停",
-      variant: "destructive",
+      variant: "ghost",
       size: "xs",
       onClick: () => {
         void runTaskAction(`${task.id}:force`, async () => {
@@ -575,27 +661,27 @@ if (root) {
       nameEl.textContent = task.name
       nameEl.title = task.name
 
-      rolePill.textContent = roleLabel(task.role)
-      statusPill.textContent = taskShortStatusLabel(task)
-      statusPill.title = taskStatusLabel(task)
-      statusPill.dataset.tone = meta.tone
+      stateEl.textContent = taskShortStatusLabel(task)
+      stateEl.title = taskStatusLabel(task)
+      stateEl.dataset.tone = meta.tone
 
-      if (task.exitCode !== undefined && !isRunning) {
-        exitPill.hidden = false
-        exitPill.textContent = `exit ${task.exitCode}`
-        exitPill.dataset.tone = task.exitCode === 0 ? "success" : "error"
-      } else {
-        exitPill.hidden = true
+      const showExit = task.exitCode !== undefined && !isRunning
+      exitSep.hidden = !showExit
+      exitEl.hidden = !showExit
+      if (showExit) {
+        exitEl.textContent = `exit ${task.exitCode}`
+        exitEl.dataset.tone = task.exitCode === 0 ? "success" : "error"
       }
 
-      if (task.restartCount > 0) {
-        restartPill.hidden = false
-        restartPill.textContent = `×${task.restartCount}`
-      } else {
-        restartPill.hidden = true
+      const showRestart = task.restartCount > 0
+      restartSep.hidden = !showRestart
+      restartEl.hidden = !showRestart
+      if (showRestart) {
+        restartEl.textContent = `×${task.restartCount}`
       }
 
-      cmdEl.textContent = [taskCommandText(task), taskOwnership(task)].filter(Boolean).join(" · ")
+      const compactCmd = `$ ${task.command}` + (task.runningCommand ? ` · 前台: ${task.runningCommand}` : "")
+      cmdEl.textContent = [roleLabel(task.role), compactCmd, taskOwnership(task)].filter(Boolean).join(" · ")
       cmdEl.title = [taskCommandText(task), task.sessionId ? `session ${task.sessionId}` : taskOwnership(task)].filter(Boolean).join("\n")
 
       // 操作按钮按角色与状态精确展示
@@ -607,9 +693,10 @@ if (root) {
       if (isRunning) {
         if (task.role === "service") {
           primaryNode.hidden = false
+          primaryNode.dataset.actionTone = ""
           primaryBtn.update({
             label: "重启",
-            variant: "outline",
+            variant: "ghost",
             loading: busyActions.has(`${task.id}:restart`),
             disabled: anyBusy,
           })
@@ -619,20 +706,24 @@ if (root) {
         stopNode.hidden = false
         stopBtn.update({
           label: "停止",
+          variant: "ghost",
           loading: busyActions.has(`${task.id}:stop`),
           disabled: anyBusy,
         })
         const showForce = stopTimedOutIds.has(task.id)
         forceNode.hidden = !showForce
+        forceNode.dataset.actionTone = showForce ? "danger" : ""
         forceStopBtn.update({
+          variant: "ghost",
           loading: busyActions.has(`${task.id}:force`),
           disabled: anyBusy,
         })
       } else {
         primaryNode.hidden = false
+        primaryNode.dataset.actionTone = task.status === "failed" ? "primary" : ""
         primaryBtn.update({
           label: task.role === "build" ? "重试" : "启动",
-          variant: task.status === "failed" ? "default" : "outline",
+          variant: "ghost",
           loading: busyActions.has(`${task.id}:restart`),
           disabled: anyBusy,
         })
@@ -641,9 +732,10 @@ if (root) {
       }
 
       logNode.hidden = !canReadLogs(task) && !isExpanded
+      logNode.dataset.actionTone = isExpanded ? "primary" : ""
       logBtn.update({
         label: isExpanded ? "收起日志" : "日志",
-        variant: isExpanded ? "secondary" : "ghost",
+        variant: "ghost",
       })
 
       attachNode.hidden = !attachable
@@ -711,29 +803,32 @@ if (root) {
     const counts = summarizeTasks(sorted)
 
     if (counts.running > 0) {
-      const pill = document.createElement("span")
-      pill.className = "mux-pill mux-num"
-      pill.dataset.tone = "info"
+      const stat = document.createElement("span")
+      stat.className = "mux-status-stat mux-num"
+      stat.dataset.tone = "info"
       const dot = document.createElement("span")
       dot.className = "mux-dot"
       dot.dataset.status = "running"
-      pill.append(dot, `${counts.running} 运行中`)
-      summaryEl.append(pill)
+      stat.append(dot, `${counts.running} 运行中`)
+      summaryEl.append(stat)
     }
 
     if (counts.failed > 0) {
-      const pill = document.createElement("span")
-      pill.className = "mux-pill mux-num"
-      pill.dataset.tone = "error"
-      pill.textContent = `${counts.failed} 失败`
-      summaryEl.append(pill)
+      const stat = document.createElement("span")
+      stat.className = "mux-status-stat mux-num"
+      stat.dataset.tone = "error"
+      const dot = document.createElement("span")
+      dot.className = "mux-dot"
+      dot.dataset.status = "failed"
+      stat.append(dot, `${counts.failed} 失败`)
+      summaryEl.append(stat)
     }
 
     if (counts.running === 0 && counts.failed === 0 && counts.total > 0) {
-      const pill = document.createElement("span")
-      pill.className = "mux-pill mux-num"
-      pill.textContent = `${counts.total} 个任务`
-      summaryEl.append(pill)
+      const stat = document.createElement("span")
+      stat.className = "mux-status-stat mux-num"
+      stat.textContent = `${counts.total} 个任务`
+      summaryEl.append(stat)
     }
 
     const backendSpan = document.createElement("span")
@@ -748,7 +843,7 @@ if (root) {
     if (backendSpan.textContent) summaryEl.append(backendSpan)
 
     // 存在已失效任务时提供一键清理入口
-    if (counts.gone > 0 && currentDirectory) {
+    if (counts.gone > 0 && currentDirectory && currentSessionId) {
       if (!pruneBtn) {
         pruneBtn = mountButton(headerActionsEl, {
           label: `清理失效 (${counts.gone})`,
@@ -756,9 +851,10 @@ if (root) {
           size: "xs",
           onClick: () => {
             const targetDir = currentDirectory
-            if (!targetDir) return
+            const sessionId = currentSessionId
+            if (!targetDir || !sessionId) return
             void runTaskAction("prune", async () => {
-              const res = await client.prune({ cwd: targetDir })
+              const res = await client.prune({ cwd: targetDir, sessionId })
               showToast("success", `已清理 ${res.pruned.length} 条已失效任务`)
             })
           },
@@ -776,7 +872,7 @@ if (root) {
       pruneBtn = null
     }
 
-    refreshBtn.update({ loading: refreshing })
+    refreshBtn.update({ loading: refreshing, disabled: !currentDirectory || !currentSessionId })
   }
 
   function reconcileRows(sorted: TaskView[]): void {
@@ -808,14 +904,15 @@ if (root) {
   function render(): void {
     const sorted = sortTasks(tasks)
     renderSummary(sorted)
+    reconcileRows(sorted)
 
-    if (!currentDirectory) {
+    if (!currentDirectory || !currentSessionId) {
       loadingSlot.hidden = true
       listEl.hidden = true
       setBanner(null)
       setEmpty({
-        title: "等待打开项目",
-        body: "打开项目目录后，此处将显示当前项目的构建与后台服务任务。",
+        title: currentDirectory ? "等待打开对话" : "等待打开项目",
+        body: "打开 OpenCode 对话后，此处仅显示当前对话的构建与后台服务任务。",
       })
       syncHeight()
       return
@@ -862,13 +959,12 @@ if (root) {
     if (sorted.length === 0 && !lastError && backend !== null) {
       listEl.hidden = true
       setEmpty({
-        title: "当前项目暂无 Mux 任务",
-        body: "由 AI 或面板发起的构建与后台服务会在此实时显示。",
+        title: "当前对话暂无 Mux 任务",
+        body: "当前 OpenCode 对话发起的构建与后台服务会在此实时显示。",
       })
     } else {
       setEmpty(null)
       listEl.hidden = sorted.length === 0
-      reconcileRows(sorted)
     }
 
     syncHeight()
@@ -882,7 +978,11 @@ if (root) {
       return 4500
     },
     run: async ({ stale }) => {
-      if (!currentDirectory) {
+      const cwd = currentDirectory
+      const sessionId = currentSessionId
+      const version = contextVersion
+      const isStale = () => stale() || version !== contextVersion
+      if (!cwd || !sessionId) {
         tasks = []
         initialLoading = false
         refreshing = false
@@ -892,10 +992,10 @@ if (root) {
       refreshing = true
       render()
       try {
-        const res = await client.listTasks({ cwd: currentDirectory })
-        if (stale()) return
+        const res = await client.listTasks({ cwd })
+        if (isStale()) return
         backend = res.backend
-        tasks = res.tasks
+        tasks = res.tasks.filter((task) => task.sessionId === sessionId)
         lastError = null
         // 同步清理已停止任务的 timeout 标记
         for (const t of tasks) {
@@ -907,22 +1007,22 @@ if (root) {
           if (target && canReadLogs(target)) {
             try {
               const logs = await client.getLogs(target.id, LOG_LINES)
-              if (stale()) return
+              if (isStale()) return
               logTextById.set(target.id, logs.tail)
               logErrorById.delete(target.id)
             } catch (logError) {
-              if (!stale()) {
+              if (!isStale()) {
                 logErrorById.set(target.id, formatClientError(logError).detail)
               }
             }
           }
         }
       } catch (error) {
-        if (!stale()) {
+        if (!isStale()) {
           lastError = formatClientError(error)
         }
       } finally {
-        if (!stale()) {
+        if (!isStale()) {
           initialLoading = false
           refreshing = false
           render()
@@ -931,16 +1031,22 @@ if (root) {
     },
   })
 
-  function handleDirectoryChange(nextDirectory: string | null, shouldTrigger = true): void {
+  function handleContextChange(nextDirectory: string | null, nextSessionId: string | null, shouldTrigger = true): void {
     const normalized = nextDirectory && nextDirectory.trim() ? nextDirectory : null
-    if (normalized === currentDirectory) return
+    if (normalized === currentDirectory && nextSessionId === currentSessionId) return
     currentDirectory = normalized
+    currentSessionId = nextSessionId
+    contextVersion += 1
     expandedLogTaskId = null
+    logLoadingId = null
     stopTimedOutIds.clear()
     logTextById.clear()
     logErrorById.clear()
+    stdinDrafts.clear()
     tasks = []
-    initialLoading = Boolean(normalized)
+    backend = undefined
+    refreshing = false
+    initialLoading = Boolean(normalized && nextSessionId)
     lastError = null
     render()
     if (shouldTrigger) void poller.triggerNow({ invalidate: true })
@@ -949,7 +1055,7 @@ if (root) {
   let started = false
   host.onReady((ctx: HostReadyContext) => {
     applyHostReady(ctx, document.documentElement)
-    handleDirectoryChange(ctx.directory, started)
+    handleContextChange(ctx.directory, ctx.session?.id ?? null, started)
     if (!started) {
       started = true
       poller.start()
@@ -957,7 +1063,11 @@ if (root) {
   })
 
   host.onDirectory((directory) => {
-    handleDirectoryChange(directory)
+    handleContextChange(directory, directory === currentDirectory ? currentSessionId : null)
+  })
+
+  host.onSession((session) => {
+    handleContextChange(currentDirectory, session?.id ?? null)
   })
 
   window.addEventListener("beforeunload", () => {

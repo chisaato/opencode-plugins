@@ -1,10 +1,10 @@
 import { createServer, type IncomingMessage, type RequestListener, type ServerResponse } from "node:http"
-import { supportsPosixMuxFeatures } from "@misakacloud/opencode-mux-core"
+import { isCleanableSuccess, supportsPosixMuxFeatures } from "@misakacloud/opencode-mux-core"
 import { version } from "../package.json"
 import { isSafeTaskId, MuxCommandError, MuxError, type HistoryCandidate, type ManagedTask, type MuxErrorCode, type MuxManager } from "@misakacloud/opencode-mux-core"
 import type {
   ErrorResponse, HealthResponse, HistoryCleanBody, HistoryCleanResponse, HistoryPreviewBody,
-  HistoryPreviewResponse, InputBody, LogsResponse, PruneBody, PruneResponse,
+  HistoryPreviewResponse, InputBody, LogsResponse, MuxSessionView, PruneBody, PruneResponse,
   RestartTaskBody, RunBuildBody, RunBuildHttpResponse, ServiceActionBody,
   ServiceActionHttpResponse, SessionCloseBody, SessionCloseResponse, StopTaskBody, TasksResponse, TaskView,
 } from "../src/types"
@@ -165,6 +165,42 @@ export function createServiceHandler({ manager, token }: ServiceOptions): Reques
         capabilities: { residentShell: backend !== null && supportsPosixMuxFeatures(backend) },
       } satisfies HealthResponse
     }
+    if (method === "GET" && pathname === "/sessions") {
+      const tasks = new Map((await manager.listTasks()).map(task => [task.id, task]))
+      const panes = await manager.listPanes({ all: true })
+      const counts = new Map<string, number>()
+      for (const pane of panes) counts.set(pane.paneId, (counts.get(pane.paneId) ?? 0) + 1)
+      const sessions = new Map<string, MuxSessionView>()
+      for (const pane of panes) {
+        const name = pane.sessionName
+        const session = sessions.get(name) ?? { name, panes: [] }
+        const stored = pane.managed && pane.taskId ? tasks.get(pane.taskId) : undefined
+        const task = stored?.paneId === pane.paneId ? stored : undefined
+        session.panes.push({
+          paneId: pane.paneId, cwd: task?.cwd ?? pane.paneCurrentPath,
+          command: task?.command ?? pane.paneCurrentCommand, dead: pane.paneDead,
+          task: task && await view(task),
+          cleanable: !!task && counts.get(pane.paneId) === 1 && isCleanableSuccess(task, pane),
+        })
+        sessions.set(name, session)
+      }
+      return { sessions: [...sessions.values()] }
+    }
+    if (method === "POST" && (pathname === "/sessions/close" || pathname === "/sessions/close-empty")) {
+      const { name, paneIds } = await readBody(request)
+      if (!Array.isArray(paneIds) || !paneIds.length ||
+        !paneIds.every(id => typeof id === "string" && /^%\d+$/.test(id))) {
+        throw new HttpError(400, "Invalid paneIds")
+      }
+      const result = await manager.closeMuxSession(text(name, "name"), paneIds,
+        pathname === "/sessions/close-empty" ? "empty" : "all")
+      if (!result) throw new HttpError(409, "会话已变化，请刷新后重新确认")
+      return result
+    }
+    if (method === "POST" && pathname === "/sessions/clean-succeeded") {
+      const { candidates } = await readBody(request)
+      return manager.cleanSucceeded(historyCandidates(candidates))
+    }
     if (method === "GET" && pathname === "/tasks") {
       const filter = {
         cwd: optionalText(searchParams.get("cwd") ?? undefined, "cwd"),
@@ -208,6 +244,7 @@ export function createServiceHandler({ manager, token }: ServiceOptions): Reques
       const body = await readBody(request)
       const filter: PruneBody = {
         cwd: optionalText(body.cwd, "cwd"),
+        sessionId: optionalText(body.sessionId, "sessionId"),
         role: oneOf(body.role, "role", ROLES, true),
       }
       return { pruned: await manager.pruneGone(filter) } satisfies PruneResponse

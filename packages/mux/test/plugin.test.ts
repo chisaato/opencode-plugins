@@ -72,16 +72,22 @@ describe("插件入口", () => {
 
   it("解析支持的内联配置，并保留有效的零值", () => {
     expect(parseMuxOptions({
-      preferred: "psmux", socketName: "dev", stateDir: "state", keepShellOnExit: false, byobuKeys: true,
+      preferred: "psmux", socketName: "dev", stateDir: "state", keepShellOnExit: "service",
+      shellRcMode: "minimal", maxRetainedBuildPanes: 0, byobuKeys: true,
       statusTheme: "ascii", defaultTimeoutMs: 0, defaultTailLines: 5, unused: true,
     })).toEqual({
-      preferred: "psmux", socketName: "dev", stateDir: "state", keepShellOnExit: false, byobuKeys: true,
+      preferred: "psmux", socketName: "dev", stateDir: "state", keepShellOnExit: "service",
+      shellRcMode: "minimal", maxRetainedBuildPanes: 0, byobuKeys: true,
       statusTheme: "ascii", defaultTimeoutMs: 0, defaultTailLines: 5,
     })
+    expect(parseMuxOptions({ keepShellOnExit: false, shellRcMode: "user", maxRetainedBuildPanes: 12 })).toMatchObject({
+      keepShellOnExit: false, shellRcMode: "user", maxRetainedBuildPanes: 12,
+    })
     expect(Object.values(parseMuxOptions({
-      preferred: "screen", socketName: " ", stateDir: 1, keepShellOnExit: "false", byobuKeys: 1,
+      preferred: "screen", socketName: " ", stateDir: 1, keepShellOnExit: "false",
+      shellRcMode: "full", maxRetainedBuildPanes: -1, byobuKeys: 1,
       statusTheme: "unknown", defaultTimeoutMs: -5, defaultTailLines: 2 ** 31,
-    }))).toEqual(Array(8).fill(undefined))
+    }))).toEqual(Array(10).fill(undefined))
     expect(parseMuxOptions(null)).toEqual(parseMuxOptions(undefined))
   })
 

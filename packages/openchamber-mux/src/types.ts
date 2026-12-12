@@ -14,6 +14,20 @@ export interface TaskView extends ManagedTask {
   attachCommand: string
 }
 
+export interface MuxPaneView {
+  paneId: string
+  cwd: string
+  command: string
+  dead: boolean
+  task?: TaskView
+  cleanable: boolean
+}
+
+export interface MuxSessionView {
+  name: string
+  panes: MuxPaneView[]
+}
+
 export interface HealthResponse {
   ok: true
   backend: MuxBackend | null
@@ -87,6 +101,7 @@ export interface InputBody {
 
 export interface PruneBody {
   cwd?: string
+  sessionId?: string
   role?: TaskRole
 }
 

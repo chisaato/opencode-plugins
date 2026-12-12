@@ -6,7 +6,7 @@ import { assertTmuxConfigTarget, validateTmuxBackendConfig } from "./config"
 import { readForegroundCommand } from "./process"
 import type {
   CommandOptions, CommandResult, CommandRunner, LivePaneInfo, ManagedPaneOptions,
-  MuxBackend, SessionHistoryTarget, StatusTheme,
+  MuxBackend, SessionHistoryTarget, ShellRcMode, StatusTheme,
 } from "./types"
 
 const OPTIONS = {
@@ -158,8 +158,10 @@ export class MuxCommandError extends Error {
 export interface RespawnPaneOptions {
   cwd: string
   command: string
+  runId?: string
   channel?: string
   muxSession?: string
+  retainShell?: boolean
   /** 提供管理元数据时同步更新 pane options，以便重新发现。 */
   metadata?: ManagedPaneOptions
 }
@@ -167,9 +169,10 @@ export interface RespawnPaneOptions {
 interface MuxClientOptions {
   byobuKeys?: boolean
   prepareExitFile?: (paneId: string, id: string) => Promise<string>
-  prepareSessionHistory?: (sessionName: string, options?: { reset?: boolean }) => Promise<SessionHistoryTarget>
+  prepareSessionHistory?: (sessionName: string, options?: { reset?: boolean; shellRcMode?: ShellRcMode }) => Promise<SessionHistoryTarget>
   deleteSessionHistory?: (sessionName: string) => Promise<void>
   statusTheme?: StatusTheme
+  shellRcMode?: ShellRcMode
 }
 
 export function createMuxClient(backend: MuxBackend, runner: CommandRunner, options: MuxClientOptions = {}) {
@@ -221,23 +224,26 @@ export function createMuxClient(backend: MuxBackend, runner: CommandRunner, opti
 
   async function respawnPane(
     paneId: string,
-    { cwd, command, channel, muxSession, metadata }: RespawnPaneOptions,
+    { cwd, command, channel, muxSession, metadata, retainShell, runId = metadata?.runId }: RespawnPaneOptions,
     taskId = metadata?.id,
     preparedHistory?: SessionHistoryTarget,
   ): Promise<void> {
-    const exitFilePrefix = taskId && await options.prepareExitFile?.(paneId, taskId)
+    const retain = (retainShell ?? metadata?.retainShell ?? true) && supportsPosixMuxFeatures(backend)
+    const exitFilePrefix = (retain || (runId && supportsPosixMuxFeatures(backend))) && taskId
+      ? await options.prepareExitFile?.(paneId, taskId) : undefined
     if (supportsPosixMuxFeatures(backend)) {
       // tmux 3.8 对 pane-died 推断窗口作用域；显式定位到 pane，覆盖会话中的每个驻留 pane。
-      if (exitFilePrefix) await checked(["set-hook", "-p", "-t", paneId, cleanupHookName, cleanupHook])
+      if (retain && exitFilePrefix) await checked(["set-hook", "-p", "-t", paneId, cleanupHookName, cleanupHook])
       // 以关闭驻留的配置重启已有任务时，撤掉之前为这个 pane 设置的清理 hook。
       else if (metadata) await checked(["set-hook", "-p", "-u", "-t", paneId, cleanupHookName])
     }
     const sessionName = muxSession ?? metadata?.muxSession
-    const sessionHistory = exitFilePrefix && supportsPosixMuxFeatures(backend)
-      ? (preparedHistory ?? (sessionName ? await options.prepareSessionHistory?.(sessionName) : undefined))
+    const sessionHistory = retain && exitFilePrefix && supportsPosixMuxFeatures(backend)
+      ? (preparedHistory ?? (sessionName ? await options.prepareSessionHistory?.(sessionName, { shellRcMode: options.shellRcMode }) : undefined))
       : undefined
     await checked(["respawn-pane", "-k", "-t", paneId, "-c", cwd,
-      ...wrapShellCommand(backend, command, channel, exitFilePrefix, sessionHistory)])
+      ...wrapShellCommand(backend, command, channel, exitFilePrefix, sessionHistory, options.shellRcMode,
+        runId ? { id: runId, retainShell: retain } : undefined)])
     if (metadata) await setMetadata(paneId, metadata)
   }
 
@@ -329,6 +335,7 @@ export function createMuxClient(backend: MuxBackend, runner: CommandRunner, opti
     }
     const paneId = result.stdout.trim()
     if (!/^%\d+$/.test(paneId)) throw new Error(`Invalid pane id from mux: ${paneId}`)
+    let sessionHistory: SessionHistoryTarget | undefined
     try {
       const remain = ["set-option", "-p", "-t", paneId, "remain-on-exit", "on"]
       if (backend.kind === "tmux") {
@@ -338,14 +345,15 @@ export function createMuxClient(backend: MuxBackend, runner: CommandRunner, opti
       await setMetadata(paneId, task)
       await applySessionTheme(task.muxSession, paneId, options.statusTheme ?? (backend.tmuxConfig === undefined ? "powerline" : "off"))
       if (options.byobuKeys && supportsPosixMuxFeatures(backend)) await enableByobuKeys(task.muxSession)
-      const sessionHistory = supportsPosixMuxFeatures(backend)
-        ? await options.prepareSessionHistory?.(task.muxSession, { reset: createdSession })
+      const retain = (task.retainShell ?? true) && supportsPosixMuxFeatures(backend)
+      sessionHistory = retain
+        ? await options.prepareSessionHistory?.(task.muxSession, { reset: createdSession, shellRcMode: options.shellRcMode })
         : undefined
       if (sessionHistory) await applySessionHistoryEnv(task.muxSession, sessionHistory)
       await respawnPane(paneId, task, task.id, sessionHistory)
     } catch (error) {
       await killPane(paneId).catch(() => {})
-      if (createdSession) await options.deleteSessionHistory?.(task.muxSession).catch(() => {})
+      if (createdSession && sessionHistory) await options.deleteSessionHistory?.(task.muxSession).catch(() => {})
       throw error
     }
     return paneId

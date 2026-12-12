@@ -1,8 +1,8 @@
-import type { HostClient } from "@openchamber/sdk"
 import { describe, expect, it, vi } from "vitest"
 import type { HistoryCleanResponse, HistoryPreviewResponse, SessionCloseResponse } from "../src/types"
 import {
   createMuxClient,
+  type JsonServiceRequest,
   formatClientError,
   HISTORY_CLEAN_MAX_BODY_BYTES,
   HistoryCleanPartialError,
@@ -11,9 +11,8 @@ import {
 } from "../src/ui/client"
 
 function mockClient(status: number, body: string) {
-  const serviceRequest = vi.fn<HostClient["serviceRequest"]>().mockResolvedValue({ status, body })
-  const host: Pick<HostClient, "serviceRequest"> = { serviceRequest }
-  const client = createMuxClient(host as HostClient)
+  const serviceRequest = vi.fn<JsonServiceRequest>().mockResolvedValue({ status, body })
+  const client = createMuxClient({ serviceRequest })
   return { client, serviceRequest }
 }
 
@@ -34,6 +33,21 @@ describe("显式日志客户端", () => {
 
 describe("关闭会话客户端", () => {
   const body = { cwd: "/projects/with space" }
+
+  it("空会话检查不可回退到强制关闭，清理失效记录保留对话范围", async () => {
+    const { client, serviceRequest } = mockClient(404, "Not found")
+    const pane = { paneId: "%2", cwd: body.cwd, command: "sh", dead: true, cleanable: false }
+    await expect(client.closeEmptySession({ name: "demo", panes: [pane] })).rejects.toMatchObject({ status: 404 })
+    expect(serviceRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      path: "/sessions/close-empty", body: JSON.stringify({ name: "demo", paneIds: ["%2"] }),
+    }))
+    const filter = { ...body, sessionId: "ses_current" }
+    serviceRequest.mockResolvedValue({ status: 200, body: '{"pruned":[]}' })
+    await client.prune(filter)
+    expect(serviceRequest).toHaveBeenLastCalledWith(expect.objectContaining({
+      path: "/prune", body: JSON.stringify(filter),
+    }))
+  })
 
   it("向关闭端点 POST JSON 而不是传查询参数，并返回共享响应", async () => {
     const response = { ok: true, removed: 2, sessionName: "oc-project" } satisfies SessionCloseResponse
@@ -128,7 +142,7 @@ describe("历史清理客户端", () => {
       expect(encoder.encode(JSON.stringify(batch)).length).toBeLessThanOrEqual(HISTORY_CLEAN_MAX_BODY_BYTES)
     }
 
-    const serviceRequest = vi.fn<HostClient["serviceRequest"]>(async (req) => {
+    const serviceRequest = vi.fn<JsonServiceRequest>(async (req) => {
       const parsed = JSON.parse(req.body!) as { candidates: Array<{ id: string }> }
       const ids = parsed.candidates.map((item) => item.id)
       const res: HistoryCleanResponse = {
@@ -138,7 +152,7 @@ describe("历史清理客户端", () => {
       }
       return { status: 200, body: JSON.stringify(res) }
     })
-    const client = createMuxClient({ serviceRequest } as unknown as HostClient)
+    const client = createMuxClient({ serviceRequest })
 
     const result = await client.cleanHistory({ cwd, includeShell: false, candidates })
     expect(serviceRequest).toHaveBeenCalledTimes(batches.length)
@@ -153,7 +167,7 @@ describe("历史清理客户端", () => {
       updatedAt: "2026-11-01T00:00:00.000Z",
       restartCount: 0,
     }))
-    const serviceRequest = vi.fn<HostClient["serviceRequest"]>()
+    const serviceRequest = vi.fn<JsonServiceRequest>()
       .mockImplementationOnce(async (req) => {
         const parsed = JSON.parse(req.body!) as { candidates: Array<{ id: string }> }
         return {
@@ -167,7 +181,7 @@ describe("历史清理客户端", () => {
       })
       .mockResolvedValueOnce({ status: 401, body: JSON.stringify({ error: "Unauthorized" }) })
 
-    const client = createMuxClient({ serviceRequest } as unknown as HostClient)
+    const client = createMuxClient({ serviceRequest })
     let caught: unknown
     try {
       await client.cleanHistory({ cwd, candidates })

@@ -5,6 +5,8 @@
   "description": "OpenChamber extension for managing OpenCode tmux/psmux builds and background services",
   "type": "module",
   "files": [
+    "page/index.html",
+    "page/main.js",
     "panel/index.html",
     "panel/main.js",
     "status/index.html",
@@ -55,6 +57,10 @@
     "name": "Mux Tasks",
     "icon": "terminal-box",
     "contributes": {
+      "page": {
+        "entry": "page/index.html",
+        "title": "Mux 会话"
+      },
       "panel": {
         "entry": "panel/index.html"
       },

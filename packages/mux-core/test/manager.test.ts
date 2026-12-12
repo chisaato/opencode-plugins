@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   buildAttachCommand, createMuxClient, createMuxManager, createMuxState, detectMuxBackend,
-  MuxCommandError, MuxError, projectMuxSession, resolveMuxStateDir, stripAnsi, wrapShellCommand,
+  isCleanableSuccess, MuxCommandError, MuxError, projectMuxSession, resolveMuxStateDir, stripAnsi, wrapShellCommand,
 } from "../src"
 import type { CommandResult, CommandRunner } from "../src"
 
@@ -119,6 +119,45 @@ describe("mux manager", () => {
   afterEach(async () => {
     vi.unstubAllEnvs()
     await rm(dir, { recursive: true, force: true })
+  })
+
+  it("allocates run IDs only for explicit AI starts and clears them for human/input restarts", async () => {
+    const ai = { ...identity, command: "sleep 60", source: "ai" as const, sessionId: "ses_run" }
+    const first = (await manager.serviceAction({ ...ai, action: "start" })).task!
+    expect(first.runId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(await manager.serviceAction({ ...ai, action: "start" })).toMatchObject({ reused: true, task: { runId: first.runId } })
+    const second = (await manager.restartTask(first.id, { source: "ai", sessionId: "ses_run" })).task!
+    expect(second.runId).toBeDefined()
+    expect(second.runId).not.toBe(first.runId)
+    const human = (await manager.restartTask(first.id)).task!
+    expect(human.runId).toBeUndefined()
+    const third = (await manager.restartTask(first.id, { source: "ai", sessionId: "ses_run" })).task!
+    const input = (await manager.restartTask(first.id, { mode: "input", source: "ai", sessionId: "ses_run" })).task!
+    expect(input.runId).toBeUndefined()
+    expect((await createMuxState().readTask(first.id))?.runId).toBeUndefined()
+    expect(third.runId).toBeDefined()
+    expect((await manager.runBuild({ ...identity, name: "missing-session", source: "ai", command: "exit 0" })).task.runId).toBeUndefined()
+    expect((await manager.runBuild({ ...identity, name: "missing-source", sessionId: "ses_run", command: "exit 0" })).task.runId).toBeUndefined()
+    const windows = createMuxManager({ runner: fake.runner, backend: { kind: "psmux", platform: "win32" }, stateDir: dir })
+    expect((await windows.runBuild({ ...ai, name: "windows", command: "exit 0" })).task.runId).toBeUndefined()
+  })
+
+  it("reads only matching run credentials without invoking the backend", async () => {
+    const { task } = await manager.runBuild({ ...identity, source: "ai", sessionId: "ses_run", command: "sleep 60", wait: false })
+    const prefix = await createMuxState().prepareExitFile(task.paneId, task.id)
+    const marker = `${prefix}${task.panePid}.txt`
+    const offline = createMuxManager({ stateDir: dir, runner: async () => { throw new Error("must not start tmux") } })
+    expect(await offline.readRunExit(task)).toBeUndefined()
+    await writeFile(marker, `0\n${task.runId} 1\n`)
+    expect(await offline.readRunExit(task)).toEqual({ exitCode: 0, interrupted: true })
+    expect(await createMuxState().readExitCode(task)).toBe(0)
+    expect(await offline.readRunExit({ ...task, runId: "another-run" })).toBeUndefined()
+    await writeFile(marker, "0\n")
+    expect(await offline.readRunExit(task)).toBeUndefined()
+    await writeFile(marker, `42\n${task.runId} 0\n`)
+    expect(await offline.readRunExit(task)).toEqual({ exitCode: 42, interrupted: false })
+    await manager.removeTask(task.id)
+    await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" })
   })
 
   it("reads declared files on psmux without introducing POSIX logging features", async () => {
@@ -265,6 +304,151 @@ describe("mux manager", () => {
     expect(fake.panes.has(blocked.paneId)).toBe(true)
     expect(await createMuxState().readTask(blocked.id)).toEqual(blocked)
     expect(await createMuxState().readTask(removable.id)).toBeUndefined()
+  })
+
+  it("跨项目批量清理仅接受服务端复核通过的 AI 成功死窗格，重复候选只处理一次", async () => {
+    const first = (await manager.runBuild({ ...identity, source: "ai", command: "exit 0", wait: false })).task
+    const second = (await manager.runBuild({
+      ...identity, cwd: join(dir, "another"), source: "ai", command: "exit 0", wait: false,
+    })).task
+    const panes = await manager.listPanes({ all: true })
+    expect(isCleanableSuccess(first, panes.find((pane) => pane.paneId === first.paneId)!)).toBe(true)
+    const marker = await writeExitMarker(first)
+    // 与已确认的退出状态一致；清理时也删除退出哨兵。
+    await writeFile(marker, "0\n")
+    expect(await manager.cleanSucceeded([first, first, second])).toEqual({
+      removed: [first.id, second.id], skipped: [], failed: [],
+    })
+    expect(fake.calls.filter((call) => call.includes("kill-pane"))).toHaveLength(2)
+    expect(await createMuxState().listTasks()).toEqual([])
+    await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" })
+  })
+
+  it("批量成功清理保护手工、驻留、失败、运行、失踪、重启及证据被修改的候选", async () => {
+    manager = createMuxManager({
+      runner: fake.runner, backend: { kind: "tmux", platform: "linux" }, maxRetainedBuildPanes: 0,
+    })
+    const make = async (name: string, command = "exit 0", source: "ai" | "human" = "ai") =>
+      (await manager.runBuild({ ...identity, name, command, source, wait: false })).task
+    const manual = await make("manual", "exit 0", "human")
+    const failed = await make("failed", "exit 42")
+    const running = await make("running", "sleep 60")
+    const shell = await make("shell", "sleep 60")
+    const prefix = await createMuxState().prepareExitFile(shell.paneId, shell.id)
+    await writeFile(`${prefix}${shell.panePid}.txt`, "0\n")
+    const [resident] = await manager.listTasks({ name: "shell" })
+    const gone = await make("gone")
+    fake.panes.delete(gone.paneId)
+    const restarted = await make("restarted")
+    await manager.restartTask(restarted.id, { command: "exit 0", source: "ai" })
+    const changed = await make("changed")
+    const count = await make("count")
+    const candidates = [manual, failed, running, resident, gone, restarted,
+      { ...changed, updatedAt: "forged" }, { ...count, restartCount: count.restartCount + 1 }]
+    expect(await manager.cleanSucceeded(candidates)).toEqual({
+      removed: [], skipped: candidates.map(({ id }) => id), failed: [],
+    })
+    expect(fake.calls.some((call) => call.includes("kill-pane"))).toBe(false)
+    expect(await createMuxState().listTasks()).toHaveLength(8)
+  })
+
+  it.each(["linked", "moved", "pid", "command", "manual", "exit"] as const)(
+    "批量成功清理保护实际 pane 身份变化：%s", async (change) => {
+      const { task } = await manager.runBuild({ ...identity, source: "ai", command: "exit 0", wait: false })
+      const pane = fake.panes.get(task.paneId)!
+      if (change === "linked") fake.panes.set("linked", {
+        ...pane, fields: { ...pane.fields, session_name: "manual-linked" },
+      })
+      if (change === "moved") pane.fields.session_name = "manual-moved"
+      if (change === "pid") pane.fields.pane_pid = "9999"
+      if (change === "command") pane.fields["@opencode_mux_cmd"] = "another command"
+      if (change === "manual") delete pane.fields["@opencode_mux_id"]
+      if (change === "exit") pane.fields.pane_dead_status = "42"
+      const currentPane = (await manager.listPanes({ all: true }))[0]
+      if (change !== "linked") expect(isCleanableSuccess(task, currentPane)).toBe(false)
+      expect(await manager.cleanSucceeded([task])).toEqual({ removed: [], skipped: [task.id], failed: [] })
+      expect(fake.calls.some((call) => call.includes("kill-pane"))).toBe(false)
+      expect(await createMuxState().readTask(task.id)).toEqual(task)
+    },
+  )
+
+  it("批量成功清理记录单项失败并继续处理后续候选", async () => {
+    const first = (await manager.runBuild({ ...identity, source: "ai", command: "exit 0", wait: false })).task
+    const second = (await manager.runBuild({
+      ...identity, name: "second", source: "ai", command: "exit 0", wait: false,
+    })).task
+    fake.killErrors.set(first.paneId, "permission denied")
+    expect(await manager.cleanSucceeded([first, first, second])).toEqual({
+      removed: [second.id], skipped: [], failed: [{ id: first.id, message: expect.stringContaining("permission denied") }],
+    })
+    expect(await createMuxState().readTask(first.id)).toEqual(first)
+  })
+
+  it.each(["clean", "close"] as const)("dead pane 缺失 PID 仍匹配原运行：%s", async (action) => {
+    const { task } = await manager.runBuild({ ...identity, source: "ai", command: "exit 0", wait: false })
+    delete fake.panes.get(task.paneId)!.fields.pane_pid
+    const [pane] = await manager.listPanes({ all: true })
+    expect(isCleanableSuccess(task, pane)).toBe(true)
+    if (action === "clean") {
+      expect(await manager.cleanSucceeded([task])).toEqual({ removed: [task.id], skipped: [], failed: [] })
+    } else {
+      expect(await manager.closeMuxSession(task.muxSession, [task.paneId])).toEqual({ removed: 1 })
+    }
+    expect(await createMuxState().readTask(task.id)).toBeUndefined()
+  })
+
+  it("关闭会话不删除已知 PID 不同的任务记录", async () => {
+    const { task } = await manager.runBuild({ ...identity, command: "exit 0", wait: false })
+    fake.panes.get(task.paneId)!.fields.pane_pid = "9999"
+    expect(await manager.closeMuxSession(task.muxSession, [task.paneId])).toEqual({ removed: 0 })
+    expect(await createMuxState().readTask(task.id)).toEqual(task)
+  })
+
+  it("关闭空会话时重新检查同一 pane ID 是否已经复用", async () => {
+    const { task } = await manager.runBuild({ ...identity, command: "exit 42", wait: false })
+    const pane = fake.panes.get(task.paneId)!
+    expect(pane.fields.pane_dead).toBe("1")
+    pane.fields.pane_dead = "0"
+    expect(await manager.closeMuxSession(task.muxSession, [task.paneId], "empty")).toBeUndefined()
+    expect(fake.calls.some(call => call.includes("kill-session"))).toBe(false)
+  })
+
+  it("关闭精确真实会话前核对 pane 集合，支持纯手工会话且不匹配名称前缀", async () => {
+    const manual = { fields: {
+      pane_id: "%900", session_name: "manual", pane_pid: "900", pane_current_path: identity.cwd, pane_dead: "0",
+    }, output: "" }
+    fake.panes.set("%900", manual)
+    fake.panes.set("%901", { ...manual, fields: { ...manual.fields, pane_id: "%901", session_name: "manual-extra" } })
+    expect(await manager.closeMuxSession("man", ["%900"])).toBeUndefined()
+    expect(await manager.closeMuxSession("manual", [])).toBeUndefined()
+    expect(await manager.closeMuxSession("manual", ["%900", "%902"])).toBeUndefined()
+    expect(fake.calls.some((call) => call.includes("kill-session"))).toBe(false)
+    expect(await manager.closeMuxSession("manual", ["%900"])).toEqual({ removed: 0 })
+    expect(fake.calls).toContainEqual(["tmux", "kill-session", "-t", "=manual"])
+    expect([...fake.panes.keys()]).toEqual(["%901"])
+    expect(await manager.closeMuxSession("manual", ["%900"])).toBeUndefined()
+  })
+
+  it("关闭真实会话只删身份匹配且未链接到别处的记录，不协调或删除其他任务", async () => {
+    const make = async (name: string) => (await manager.runBuild({
+      ...identity, name, command: "sleep 60", wait: false,
+    })).task
+    const removable = await make("removable")
+    const linked = await make("linked")
+    const replaced = await make("replaced")
+    const other = (await manager.runBuild({
+      ...identity, cwd: join(dir, "other"), command: "sleep 60", wait: false,
+    })).task
+    const pane = fake.panes.get(linked.paneId)!
+    fake.panes.set("linked", { ...pane, fields: { ...pane.fields, session_name: "manual-linked" } })
+    delete fake.panes.get(replaced.paneId)!.fields["@opencode_mux_id"]
+    const marker = await writeExitMarker(removable)
+    expect(await manager.closeMuxSession(removable.muxSession, [replaced.paneId, linked.paneId, removable.paneId]))
+      .toEqual({ removed: 1 })
+    expect((await createMuxState().listTasks()).map(({ id }) => id).sort()).toEqual([linked.id, replaced.id, other.id].sort())
+    expect(fake.panes.has("linked")).toBe(true)
+    expect(fake.panes.has(other.paneId)).toBe(true)
+    await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" })
   })
 
   it("保留后端探测的 null 契约，由管理器返回错误码", async () => {
@@ -476,9 +660,18 @@ describe("backend and state helpers", () => {
       const zshrc = await readFile(join(first.zshDir, ".zshrc"), "utf8")
       const zshenv = await readFile(join(first.zshDir, ".zshenv"), "utf8")
       expect(zshenv).toContain("__OC_MUX_ORIG_ZDOTDIR")
+      expect(zshrc).toContain("export OPENCODE_MUX=1")
+      expect(zshrc).toContain('source "${ZDOTDIR:-$HOME}/.zshrc"')
       expect(zshrc).toContain(`HISTFILE='${first.zshHistoryFile}'`)
       expect(zshrc).toContain("fc -AI 2>/dev/null")
       expect(zshrc).not.toContain("SAVEHIST=0")
+
+      const minimal = await state.prepareSessionHistory("oc-proj-minimal", { reset: true, shellRcMode: "minimal" })
+      const minimalRc = await readFile(join(minimal.zshDir, ".zshrc"), "utf8")
+      expect(minimalRc).toContain("export OPENCODE_MUX=1")
+      expect(minimalRc).not.toContain('source "${ZDOTDIR:-$HOME}/.zshrc"')
+      expect(minimalRc).toContain("PS1=")
+      expect(minimalRc).toContain(`HISTFILE='${minimal.zshHistoryFile}'`)
 
       const script = wrapShellCommand({ kind: "tmux", platform: "linux" }, "bun test", undefined, "/tmp/oc-exit-", first)[2]
       expect(script).toContain(`ZDOTDIR='${first.zshDir}'`)
@@ -506,5 +699,50 @@ describe("backend and state helpers", () => {
     controller.abort()
     expect(await waiting).toBe(false)
     expect(fake.cancelledWaits).toBe(1)
+  })
+
+  it("按 role 区分 keepShellOnExit 默认策略，并支持 maxRetainedBuildPanes LRU 清理", async () => {
+    const testDir = await mkdtemp(join(tmpdir(), "oc-mux-lru-"))
+    const prevStateDir = process.env.OPENCODE_MUX_STATE_DIR
+    process.env.OPENCODE_MUX_STATE_DIR = join(testDir, "state")
+    try {
+      const testIdentity = { cwd: join(testDir, "proj"), name: "build" }
+      const fake = fakeMux()
+      const state = createMuxState()
+      const bounded = createMuxManager({
+        backend: { kind: "tmux", platform: "linux" }, runner: fake.runner, pollIntervalMs: 1, maxRetainedBuildPanes: 2,
+      })
+      const { task: svc } = await bounded.serviceAction({ ...testIdentity, name: "svc", action: "start", command: "sleep 60" })
+      expect(fake.calls.some((call) => call.includes("set-hook") && call.includes("pane-died[100]"))).toBe(true)
+
+      const { task: running } = await bounded.runBuild({ ...testIdentity, name: "running", command: "sleep 60", wait: false })
+      const { task: b1 } = await bounded.runBuild({ ...testIdentity, name: "b1", command: "exit 0" })
+      const { task: b2 } = await bounded.runBuild({ ...testIdentity, name: "b2", command: "exit 1" })
+      const otherCwd = join(testDir, "other")
+      const { task: other } = await bounded.runBuild({ cwd: otherCwd, name: "other", command: "exit 0" })
+
+      // 让 b2 比 b1 更旧，验证按 updatedAt 升序淘汰 b2 而非 b1。
+      await state.writeTask({ ...b2, updatedAt: "2025-01-01T00:00:00.000Z" })
+      await state.writeTask({ ...b1, updatedAt: "2025-01-02T00:00:00.000Z" })
+
+      const { task: b3 } = await bounded.runBuild({ ...testIdentity, name: "b3", command: "exit 0" })
+      const remainingIds = (await bounded.listTasks()).map((task) => task.id)
+      expect(remainingIds).not.toContain(b2.id)
+      expect(remainingIds).toEqual(expect.arrayContaining([svc!.id, running.id, b1.id, b3.id, other.id]))
+      expect(fake.panes.has(b2.paneId)).toBe(false)
+
+      // 传入 0 / 负数 / Infinity 可禁用自动清理。
+      for (const disabledLimit of [0, -1, Infinity]) {
+        const unlimited = createMuxManager({
+          backend: { kind: "tmux", platform: "linux" }, runner: fake.runner, pollIntervalMs: 1, maxRetainedBuildPanes: disabledLimit,
+        })
+        await unlimited.runBuild({ ...testIdentity, name: `u-${disabledLimit}`, command: "exit 0" })
+      }
+      expect((await bounded.listTasks({ cwd: testIdentity.cwd, role: "build" })).length).toBeGreaterThanOrEqual(5)
+    } finally {
+      if (prevStateDir === undefined) delete process.env.OPENCODE_MUX_STATE_DIR
+      else process.env.OPENCODE_MUX_STATE_DIR = prevStateDir
+      await rm(testDir, { recursive: true, force: true })
+    }
   })
 })

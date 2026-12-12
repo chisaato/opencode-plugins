@@ -39,7 +39,7 @@ OpenChamber 服务只监听服务端 `127.0.0.1`，使用宿主注入的 Bearer 
    bun run build
    ```
 
-   完整扩展应包含 `panel/main.js`、`status/main.js`、`service/main.js`、`opencode-plugin/index.js`；`--service-only` 仅用于服务调试，不是完整扩展安装产物。
+   完整扩展应包含 `page/main.js`、`panel/main.js`、`status/main.js`、`service/main.js`、`opencode-plugin/index.js`；`--service-only` 仅用于服务调试，不是完整扩展安装产物。
 2. 在 OpenChamber Web/桌面版的 **Settings → Extensions（设置 → 扩展）**中从文件夹安装构建后的 `packages/openchamber-mux`，审核并批准 `service` 和 `opencodePlugin` 权限，打开 **Mux Tasks** 面板。若宿主已经为其管理的 OpenCode 实例自动注入该插件，就**不要**再在该实例的 `plugins` 中配置第二份。
 3. 若使用自行管理的 OpenCode，需在全局 `~/.config/opencode/opencode.jsonc` 的现有 `plugins` 数组中**仅保留一条**指向扩展中 `opencode-plugin` 目录的路径，再重启 OpenCode。例如把示例路径替换为你机器上的实际绝对路径：
 
@@ -69,6 +69,15 @@ OpenChamber 服务只监听服务端 `127.0.0.1`，使用宿主注入的 Bearer 
 
 ## 快速上手
 
+从左上角 **页面 → Mux 会话** 查看当前 socket 下所有项目的 tmux 会话，包括手动创建的会话。无需等重启：
+
+- **关闭空会话**：所有窗口内的所有窗格都已退出时才关闭，不限退出码和来源。即使只有一个窗口还在运行或保留着可交互的 shell，也会跳过整个会话。
+- **清理成功 AI 窗格**：只移除 AI 发起、退出码为 0 且已结束的窗格。保留失败任务、运行中的进程、驻留 shell 和共享窗格。清掉最后一个窗格时，tmux 会关闭该会话。
+- 单独关闭一个会话会影响其中的所有窗口，包括手动打开的终端。确认前请检查运行中的程序；窗格列表有变化时需刷新后重新确认。
+- 已经消失的会话不在概览中；历史记录仍可从项目面板清理。
+
+右侧工作状态栏只显示当前项目中由当前 OpenCode 对话发起的任务，清理失效记录也限定在该对话。跨对话管理请使用全局概览或 Mux Tasks 面板。
+
 1. 在 OpenCode 中请 AI 调用 `mux_run_build`，例如传入以下工具参数（这是**工具入参**，不是 shell 命令；`cwd` 省略时为当前项目）：
 
    ```json
@@ -93,6 +102,10 @@ OpenChamber 服务只监听服务端 `127.0.0.1`，使用宿主注入的 Bearer 
    ```
 
    然后人在已附加的终端确认内容，**自己按回车**执行。`mux_list` 中的 `shell: true` 表示原命令已结束、pane 仍有交互式 shell；记录的状态和退出码仍指**原命令**。也可在面板的标准输入栏取消勾选“回车”后发送文本。
+
+### 会话通知
+
+仅 AI 通过 OpenCode 工具发起的 POSIX tmux 命令会向原会话回传后台退出结果。监听绑定单次执行，不跟随窗格。面板启动或重启、人工在终端重跑、预填命令后人工回车都不产生会话通知。Ctrl+C、主动停止或移除不会按失败唤醒会话。
 
 ## 按键与退出
 
@@ -167,7 +180,7 @@ OpenChamber 服务只监听服务端 `127.0.0.1`，使用宿主注入的 Bearer 
 | `stateDir` | 非空路径；默认按环境变量和用户目录解析 | 任务记录与 `exit/` 哨兵目录；相对路径以 OpenCode 当前项目目录为基准。只设置插件此项不会修改扩展服务状态目录。 |
 | `defaultTimeoutMs` | 非负整数；未设置时构建等待 120000 ms，服务停止 2000 ms | 覆盖两种操作的默认超时；超时不自动杀死构建，停止服务可用 `force:true` 强停。 |
 | `defaultTailLines` | 非负整数；未设置时构建 80 行、服务/重启 30 行 | 覆盖这些工具的默认尾部行数；`0` 禁用抓取。 |
-| `keepShellOnExit` | 布尔值，默认 `true` | POSIX tmux 中命令退出后保留交互式 shell 并用哨兵记录原命令退出码；设 `false` 不驻留 shell，也不启用该哨兵机制，按原有 pane 退出行为处理。Windows/psmux 沿用原行为。 |
+| `keepShellOnExit` | 布尔值或 `"service"`，默认仅服务驻留 | POSIX tmux 中命令退出后是否保留交互式 shell。关闭驻留不会关闭 AI 命令的单次退出通知。Windows/psmux 沿用原行为。 |
 | `byobuKeys` | 布尔值；普通模式默认 `true`，自定义 tmux 配置默认 `false` | 对 mux 创建的 tmux 会话启用上表键位；设 `false` 不设置这些自定义键位，使用 tmux 自身键位。Windows/psmux 沿用原行为。 |
 | `statusTheme` | `"powerline" \| "ascii" \| "off"`；自定义 tmux 配置默认 `off` | 指定 Mux 状态栏样式；`off` 保留 tmux 自身样式。 |
 
@@ -201,13 +214,17 @@ OpenChamber 服务只监听服务端 `127.0.0.1`，使用宿主注入的 Bearer 
 | `POST /services` | `{"action":"start","name":"开发服务","cwd":"/path/to/project","command":"npm run dev"}`；`action` 可为 `start/restart/stop/status/remove`；`command?`（新服务必填）、`restartIfRunning?`、`force?`、`timeoutMs?`。 | `{"ok":true,"task":TaskView,"timedOut":false}`；找不到时 `task` 可缺省、`ok:false`。 |
 | `POST /history/preview` | `{"cwd":"/path/to/project","includeShell":false,"retentionDays":7}`；后两项可选。 | `{"tasks":[ManagedTask,...]}`；不移除任务。 |
 | `POST /history/clean` | 沿用预览参数，增加 `candidates` 数组，逐项传回预览记录的 `id`、`updatedAt` 和 `restartCount`。 | `{"removed":["id"],"skipped":["id"],"failed":[{"id":"...","message":"..."}]}`。 |
-| `POST /prune` | `{"cwd":"/path/to/project","role":"build"}`；两项均可选，`role` 为 `build/service`。 | `{"pruned":[ManagedTask,...]}`；清理范围内已失去 pane 的记录。 |
+| `POST /prune` | `{"cwd":"/path/to/project","role":"build","sessionId":"ses_current"}`；均可选，`role` 为 `build/service`。 | `{"pruned":[ManagedTask,...]}`；清理范围内已失去 pane 的记录。 |
 | `DELETE /tasks/:id` | 无 | `{"ok":true,"task":TaskView}`；删除指定任务 pane 和记录。 |
 | `POST /tasks/:id/restart` | `{"command":"新的命令"}`；`command?`，省略沿用旧命令。 | `{"ok":true,"task":TaskView}`，可带 `timedOut`。 |
 | `POST /tasks/:id/stop` | `{"force":false,"timeoutMs":2000}`；均可选；`force:true` 在停止超时后强制关闭 pane。 | `{"ok":true,"task":TaskView,"timedOut":false}`；超时未强停可返回 `ok:false,timedOut:true`。 |
 | `POST /tasks/:id/input` | `{"input":"rs","enter":true}`；`input` 必填但可为空，`enter?` 默认发送回车。 | `{"ok":true}`；非运行中的任务可能返回 409，不存在/无 pane 返回 404。 |
 | `GET /tasks/:id/logs` | 查询 `lines?`（默认 120，非负整数） | `{"id":"...","status":"succeeded","exitCode":0,"tail":"...","attachCommand":"...","sources":[{"kind":"pane","label":"..."}]}`；没有退出码时 `exitCode` 可缺省，无可读 pane 且未声明文件日志返回 404；声明 `logPath` 的任务在 pane 消失后仍返回文件来源。 |
 | `POST /session/close` | `{"cwd":"/path/to/project"}`（必填） | `{"ok":true,"removed":2,"sessionName":"oc-project-..."}`；关闭整个项目复用器会话、删除记录并使已附加终端脱离。 |
+| `GET /sessions` | 无 | 当前后端所有会话及窗格，`cleanable` 表示能否批量清理。 |
+| `POST /sessions/close` | `{"name":"demo","paneIds":["%1","%2"]}` | 按完整名称关闭会话，返回删除的任务记录数 `removed`。窗格集合已变或会话不存在时返回 409。 |
+| `POST /sessions/close-empty` | 同上 | 额外检查所有窗格均已退出；仍有存活窗格时返回 409。 |
+| `POST /sessions/clean-succeeded` | `{"candidates":[{"id":"…","updatedAt":"…","restartCount":0}]}` | 跨项目重新核对已成功的 AI 窗格，返回 `removed`、`skipped`、`failed`。 |
 
 如果需要用终端在**本机且已通过宿主安全获得凭据**的环境调试（不要把实际 token 粘贴给 AI），以下命令可复制执行；日常操作优先使用面板与工具：
 
@@ -227,6 +244,6 @@ curl -fsS -H "Authorization: Bearer $OPENCHAMBER_SERVICE_TOKEN" \
 | 面板显示找不到复用器 | 在 **OpenChamber 服务端**检查 `tmux`/`psmux` 是否安装并处于服务进程 `PATH`；OpenCode CLI 也要分别能找到它。缺失时扩展面板仍可打开，但无法运行任务。 |
 | CLI 有任务、面板没有，或 attach 找不到会话 | 核对两端的主机、用户、状态目录、后端和 socket；`options.stateDir/socketName` 只作用于 OpenCode 插件，不会自动同步至扩展服务。非默认 socket 用返回的 `attachCommand`。 |
 | 构建工具超时是否终止任务？ | 不会；继续用 `mux_list` / `mux_logs` 或复制 `attachCommand` 检查。HTTP 构建如果 `wait:true` 最多等待 15 秒；OpenCode 工具默认最多等 120 秒。 |
-| 为什么命令结束后 pane 还活着、状态却已经是完成/失败？ | POSIX tmux 默认驻留 shell；`shell:true` 标识该状态，`exit/` 哨兵记录**原命令**退出码，避免把驻留 shell 误认作原任务仍在运行。要保留现场按 F6；退出 shell 用 Ctrl+D/`exit`。禁用 `keepShellOnExit` 可关闭驻留和这套哨兵。 |
+| 为什么命令结束后 pane 还活着、状态却已经是完成/失败？ | `shell:true` 表示驻留 shell，`exit/` 哨兵记录**原命令**退出码。要保留现场按 F6；退出 shell 用 Ctrl+D/`exit`。禁用 `keepShellOnExit` 可关闭驻留。 |
 | pane 已死或被外部关闭，记录还在？ | 协调检查会将找不到的 pane 标为 `gone`（显式强停可保留 `stopped`）；用 `mux_list({"pruneGone":true})` 或面板“清理历史”清除失效记录。不要手工编辑 `tasks/` 与 `exit/`：重启、删除、清理会处理对应哨兵，哨兵按任务 ID、pane 和 PID 区分运行代次。 |
 | 退出码与状态如何映射？ | 取得原命令退出码时：`0 → succeeded`，`≥128 → stopped`，其他非零值 `→ failed`。无哨兵时根据 pane 存活、pane 退出码与停止请求判断；无 pane 为 `gone`，不能把所有非零退出都当作失败。 |

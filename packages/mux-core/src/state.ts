@@ -3,7 +3,7 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promise
 import { homedir } from "node:os"
 import { basename, join, resolve } from "node:path"
 import { zshHistoryRcFiles } from "./backend"
-import type { ManagedTask, SessionHistoryTarget } from "./types"
+import type { ManagedTask, SessionHistoryTarget, ShellRcMode } from "./types"
 
 export function resolveMuxStateDir(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
   return env.OPENCODE_MUX_STATE_DIR || (env.XDG_STATE_HOME
@@ -28,6 +28,7 @@ function checkTask(value: unknown, id: string): value is ManagedTask {
     && ["running", "succeeded", "failed", "stopped", "gone"].includes(task.status ?? "")
     && typeof task.name === "string" && typeof task.cwd === "string" && typeof task.command === "string"
     && (task.logPath === undefined || typeof task.logPath === "string")
+    && (task.runId === undefined || (typeof task.runId === "string" && isSafeTaskId(task.runId)))
     && typeof task.muxSession === "string" && /^%\d+$/.test(task.paneId ?? "")
     && Number.isSafeInteger(task.restartCount) && typeof task.createdAt === "string" && typeof task.updatedAt === "string"
 }
@@ -49,7 +50,7 @@ export function createMuxState(stateDir = resolveMuxStateDir()) {
 
   async function prepareSessionHistory(
     sessionName: string,
-    { reset = false }: { reset?: boolean } = {},
+    { reset = false, shellRcMode = "user" }: { reset?: boolean; shellRcMode?: ShellRcMode } = {},
   ): Promise<SessionHistoryTarget> {
     const sessionDir = sessionHistoryPath(sessionName)
     const zshDir = join(sessionDir, "zsh")
@@ -62,7 +63,7 @@ export function createMuxState(stateDir = resolveMuxStateDir()) {
     await mkdir(historyDir, { recursive: true, mode: 0o700 })
     await mkdir(sessionDir, { recursive: true, mode: 0o700 })
     await mkdir(zshDir, { recursive: true, mode: 0o700 })
-    const files = zshHistoryRcFiles(target.zshHistoryFile)
+    const files = zshHistoryRcFiles(target.zshHistoryFile, shellRcMode)
     await Promise.all(Object.entries(files).map(async ([name, content]) => {
       const dest = join(zshDir, name)
       if (!reset && await readFile(dest, "utf8").catch(() => undefined) === content) return
@@ -105,18 +106,29 @@ export function createMuxState(stateDir = resolveMuxStateDir()) {
     }
   }
 
-  async function readExitCode({ paneId, id, panePid }: Pick<ManagedTask, "paneId" | "id" | "panePid">): Promise<number | undefined> {
+  async function readExitRecord({ paneId, id, panePid }: Pick<ManagedTask, "paneId" | "id" | "panePid">) {
     // tmux 不为 dead pane 提供 PID；首次发现就已退出时，按任务查找唯一的哨兵。
     const files = panePid === undefined ? await findExitFiles(paneId, id) : [`${exitFilePrefix(paneId, id)}${panePid}.txt`]
     if (files.length !== 1) return undefined
     try {
-      const content = await readFile(files[0], "utf8")
-      const code = Number(content)
-      return /^\d+\n$/.test(content) && Number.isSafeInteger(code) ? code : undefined
+      const match = /^(\d+)\n(?:([a-zA-Z0-9_-]+) ([01])\n)?$/.exec(await readFile(files[0], "utf8"))
+      if (!match || !Number.isSafeInteger(Number(match[1]))) return undefined
+      return { exitCode: Number(match[1]), runId: match[2], interrupted: match[3] === "1" }
     } catch (error) {
       if (isMissing(error)) return undefined
       throw error
     }
+  }
+
+  async function readExitCode(task: Pick<ManagedTask, "paneId" | "id" | "panePid">): Promise<number | undefined> {
+    return (await readExitRecord(task))?.exitCode
+  }
+
+  async function readRunExit(task: ManagedTask): Promise<{ exitCode: number; interrupted: boolean } | undefined> {
+    if (!task.runId || !isSafeTaskId(task.runId)) return undefined
+    const record = await readExitRecord(task)
+    if (!record || record.runId !== task.runId) return undefined
+    return { exitCode: record.exitCode, interrupted: record.interrupted }
   }
 
   async function deleteExitFile({ paneId, id, panePid }: Pick<ManagedTask, "paneId" | "id" | "panePid">): Promise<void> {
@@ -164,7 +176,7 @@ export function createMuxState(stateDir = resolveMuxStateDir()) {
 
   return {
     stateDir, readTask, writeTask, deleteTask, listTasks,
-    prepareExitFile, readExitCode, deleteExitFile,
+    prepareExitFile, readExitCode, readRunExit, deleteExitFile,
     prepareSessionHistory, deleteSessionHistory,
   }
 }

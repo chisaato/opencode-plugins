@@ -1,12 +1,10 @@
-import type { HostClient } from "@openchamber/sdk"
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 import { createMuxClient, formatClientError, ServiceApiError } from "../src/ui/client"
 
 function requestError(status: number, body: object) {
-  const host: Pick<HostClient, "serviceRequest"> = {
-    serviceRequest: vi.fn<HostClient["serviceRequest"]>().mockResolvedValue({ status, body: JSON.stringify(body) }),
-  }
-  return createMuxClient(host as HostClient).getLogs("missing-task")
+  return createMuxClient({
+    serviceRequest: async () => ({ status, body: JSON.stringify(body) }),
+  }).getLogs("missing-task")
 }
 
 describe("Mux 客户端错误协议", () => {

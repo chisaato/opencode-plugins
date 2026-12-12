@@ -17,6 +17,9 @@ const view = { ...task, attachCommand }
 function fakeManager() {
   return {
     stateDir: "/local/state",
+    readRunExit: vi.fn<MuxManager["readRunExit"]>(),
+    closeMuxSession: vi.fn<MuxManager["closeMuxSession"]>(),
+    cleanSucceeded: vi.fn<MuxManager["cleanSucceeded"]>(),
     readLogs: vi.fn<MuxManager["readLogs"]>().mockResolvedValue({
       tail: "external output", sources: [{ kind: "file", path: "/local/log", label: "日志文件 /local/log" }],
     }),
@@ -224,8 +227,9 @@ describe("OpenChamber Mux HTTP service", () => {
     expect(await call(`/tasks/${task.id}/logs`)).toEqual(missing)
   })
 
-  it("prunes only with the supplied cwd and role filter", async () => {
-    const filter = { cwd: task.cwd, role: "build" }
+  it("prunes only with the supplied cwd, chat session and role filter", async () => {
+    const filter = { cwd: task.cwd, role: "build", sessionId: "ses_current" }
+    expect((await post("/prune", { sessionId: "" })).status).toBe(400)
     expect(await post("/prune", filter)).toEqual({ status: 200, body: { pruned: [{ ...task, status: "gone" }] } })
     expect(manager.pruneGone).toHaveBeenCalledWith(filter)
   })

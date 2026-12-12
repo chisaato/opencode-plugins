@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process"
 import { assertTmuxConfigTarget, validateTmuxBackendConfig } from "./config"
-import type { CommandRunner, DetectMuxBackendOptions, MuxBackend, SessionHistoryTarget } from "./types"
+import type { CommandRunner, DetectMuxBackendOptions, MuxBackend, SessionHistoryTarget, ShellRcMode } from "./types"
 
 /** 执行复用器命令时不经过宿主 shell。 */
 export function createCommandRunner(): CommandRunner {
@@ -58,7 +58,7 @@ function zdotForwardLines(name: string): string {
   ].join("\n") + "\n"
 }
 
-function zshRcLines(zshHistoryFile?: string): string[] {
+function zshRcLines(zshHistoryFile?: string, shellRcMode: ShellRcMode = "user"): string[] {
   const isolate = zshHistoryFile ? [
     'typeset +x HISTFILE 2>/dev/null',
     `HISTFILE=${quotePosixShell(zshHistoryFile)}`,
@@ -70,10 +70,15 @@ function zshRcLines(zshHistoryFile?: string): string[] {
     'SAVEHIST=0',
     'unsetopt SHARE_HISTORY INC_APPEND_HISTORY INC_APPEND_HISTORY_TIME APPEND_HISTORY 2>/dev/null',
   ]
+  // minimal 模式跳过用户 .zshrc，避免 p10k/nvm 等重型插件在驻留 pane 中常驻额外子进程。
+  const userRc = shellRcMode === "minimal"
+    ? ["PS1='%n@%m:%~%# '"]
+    : ['[ -r "${ZDOTDIR:-$HOME}/.zshrc" ] && source "${ZDOTDIR:-$HOME}/.zshrc"']
   return [
+    'export OPENCODE_MUX=1',
     'if [ -n "${__OC_MUX_ORIG_ZDOTDIR:-}" ]; then export ZDOTDIR="$__OC_MUX_ORIG_ZDOTDIR"; else unset ZDOTDIR; fi',
     'unset __OC_MUX_ORIG_ZDOTDIR',
-    '[ -r "${ZDOTDIR:-$HOME}/.zshrc" ] && source "${ZDOTDIR:-$HOME}/.zshrc"',
+    ...userRc,
     ...isolate,
     '__oc_mux_inject_history() {',
     '  precmd_functions=(${precmd_functions:#__oc_mux_inject_history})',
@@ -90,11 +95,14 @@ function zshRcLines(zshHistoryFile?: string): string[] {
 }
 
 /** 生成隔离 zsh 历史并透传用户原始 ZDOTDIR 配置的 rc 文件内容。 */
-export function zshHistoryRcFiles(zshHistoryFile?: string): Record<".zshenv" | ".zprofile" | ".zshrc" | ".zlogin" | ".zlogout", string> {
+export function zshHistoryRcFiles(
+  zshHistoryFile?: string,
+  shellRcMode: ShellRcMode = "user",
+): Record<".zshenv" | ".zprofile" | ".zshrc" | ".zlogin" | ".zlogout", string> {
   return {
     ".zshenv": zdotForwardLines(".zshenv"),
     ".zprofile": zdotForwardLines(".zprofile"),
-    ".zshrc": `${zshRcLines(zshHistoryFile).join("\n")}\n`,
+    ".zshrc": `${zshRcLines(zshHistoryFile, shellRcMode).join("\n")}\n`,
     ".zlogin": zdotForwardLines(".zlogin"),
     ".zlogout": zdotForwardLines(".zlogout"),
   }
@@ -139,7 +147,11 @@ function bashRcLines(bashHistoryFile?: string): string[] {
  * 并将 HISTFILE 隔离在会话内（未指定会话目录时禁用 HISTFILE 持久化），
  * 避免污染宿主全局 shell 历史。其他 shell 走原有 fallback。
  */
-function interactiveShellWithHistory(command: string, sessionHistory?: SessionHistoryTarget): string {
+function interactiveShellWithHistory(
+  command: string,
+  sessionHistory?: SessionHistoryTarget,
+  shellRcMode: ShellRcMode = "user",
+): string {
   const tmpDir = '"${TMPDIR:-/tmp}/oc-mux-hist.XXXXXX"'
   const writeBashRc = `printf '%s\\n' ${bashRcLines(sessionHistory?.bashHistoryFile).map(quotePosixShell).join(" ")} > "$__oc_tmp/bashrc"`
   let zshBranch: string
@@ -147,7 +159,7 @@ function interactiveShellWithHistory(command: string, sessionHistory?: SessionHi
     const zshDir = quotePosixShell(sessionHistory.zshDir)
     zshBranch = `zsh) if [ -d ${zshDir} ]; then if [ -n "\${ZDOTDIR:-}" ] && [ "$ZDOTDIR" != ${zshDir} ]; then export __OC_MUX_ORIG_ZDOTDIR="$ZDOTDIR"; fi; __OC_HIST_CMD="$__oc_hist_cmd" ZDOTDIR=${zshDir} exec "$__oc_shell" -i; fi ;;`
   } else {
-    const writeZshRc = Object.entries(zshHistoryRcFiles()).map(([file, content]) =>
+    const writeZshRc = Object.entries(zshHistoryRcFiles(undefined, shellRcMode)).map(([file, content]) =>
       `printf '%s' ${quotePosixShell(content)} > "$__oc_tmp/${file}"`,
     ).join("; ")
     zshBranch = `zsh) if __oc_tmp=$(mktemp -d ${tmpDir}); then ${writeZshRc}; if [ -n "\${ZDOTDIR:-}" ]; then export __OC_MUX_ORIG_ZDOTDIR="$ZDOTDIR"; fi; __OC_HIST_DIR="$__oc_tmp" __OC_HIST_CMD="$__oc_hist_cmd" ZDOTDIR="$__oc_tmp" exec "$__oc_shell" -i; fi ;;`
@@ -196,6 +208,8 @@ export function wrapShellCommand(
   channel?: string,
   exitFilePrefix?: string,
   sessionHistory?: SessionHistoryTarget,
+  shellRcMode: ShellRcMode = "user",
+  run?: { id: string; retainShell: boolean },
 ): string[] {
   // A trailing semicolon in an argv forwarded to tmux is a tmux command separator.
   const direct = command.endsWith(";") ? `${command}${useCmd(backend) ? " " : "\n"}` : command
@@ -206,12 +220,12 @@ export function wrapShellCommand(
       : ""
     return ["sh", "-lc",
       // 外层捕获 Ctrl+C，内层仍按原样执行用户命令并返回退出码。
-      `trap ':' INT; sh -lc ${quotePosixShell(command)}; __rc=$?; `
+      `__oc_interrupted=0; trap '__oc_interrupted=1' INT; sh -lc ${quotePosixShell(command)}; __rc=$?; `
       + `__oc_exit=${quotePosixShell(exitFilePrefix)}$$.txt; `
       + 'if __oc_tmp=$(mktemp "${__oc_exit}.XXXXXX"); then '
-      + 'if ! { printf \'%s\\n\' "$__rc" > "$__oc_tmp" && mv -f "$__oc_tmp" "$__oc_exit"; }; then rm -f "$__oc_tmp"; fi; fi; '
+      + `if ! { { printf '%s\\n' "$__rc"; ${run ? `printf '%s %s\\n' ${quotePosixShell(run.id)} "$__oc_interrupted"; ` : ""}} > "$__oc_tmp" && mv -f "$__oc_tmp" "$__oc_exit"; }; then rm -f "$__oc_tmp"; fi; fi; `
       + signal
-      + interactiveShellWithHistory(command, sessionHistory)]
+      + (run && !run.retainShell ? 'exit "$__rc"' : interactiveShellWithHistory(command, sessionHistory, shellRcMode))]
   }
   if (!channel) return useCmd(backend) ? ["cmd.exe", "/d", "/c", direct] : ["sh", "-lc", direct]
   const args = muxCommandArgs(backend, ["wait-for", "-S", channel])

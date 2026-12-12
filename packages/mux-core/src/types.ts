@@ -1,6 +1,8 @@
 export type MuxKind = "tmux" | "psmux"
 export type TaskRole = "build" | "service"
 export type StatusTheme = "powerline" | "ascii" | "off"
+export type KeepShellOnExit = boolean | "service"
+export type ShellRcMode = "user" | "minimal"
 export type TaskStatus = "running" | "succeeded" | "failed" | "stopped" | "gone"
 export type TriggerSource = "ai" | "human" | "openchamber"
 
@@ -16,6 +18,8 @@ export interface ManagedTask {
   /** 调用方的 OpenCode 会话，与复用器会话相互独立。 */
   sessionId?: string
   source?: TriggerSource
+  /** 仅显式 AI 启动的 POSIX 命令拥有本轮退出凭据。 */
+  runId?: string
   muxKind: MuxKind
   muxSession: string
   socketName?: string
@@ -94,6 +98,7 @@ export interface DetectMuxBackendOptions {
 
 export interface ManagedPaneOptions {
   id: string
+  runId?: string
   role: TaskRole
   name: string
   cwd: string
@@ -101,13 +106,16 @@ export interface ManagedPaneOptions {
   muxSession: string
   sessionId?: string
   channel?: string
+  retainShell?: boolean
 }
 
 export interface MuxManagerOptions extends DetectMuxBackendOptions {
   backend?: MuxBackend
   stateDir?: string
   pollIntervalMs?: number
-  keepShellOnExit?: boolean
+  keepShellOnExit?: KeepShellOnExit
+  shellRcMode?: ShellRcMode
+  maxRetainedBuildPanes?: number
   byobuKeys?: boolean
   statusTheme?: StatusTheme
 }
@@ -125,6 +133,7 @@ export interface RunBuildOptions extends TaskIdentity {
   wait?: boolean
   timeoutMs?: number
   tailLines?: number
+  keepShellOnExit?: boolean
 }
 
 export interface RunBuildResult {
@@ -184,6 +193,7 @@ export interface ServiceActionOptions extends TaskIdentity, StopTaskOptions {
 
 export interface ServiceActionResult {
   ok: boolean
+  reused?: boolean
   task?: ManagedTask
   timedOut?: boolean
 }

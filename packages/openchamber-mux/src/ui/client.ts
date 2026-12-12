@@ -1,4 +1,4 @@
-import { HostRequestError, type HostClient, type HostRequestErrorCode } from "@openchamber/sdk"
+import { HostRequestError, type GuestServiceRequest, type HostClient, type HostRequestErrorCode } from "@openchamber/sdk"
 import type { HistoryCandidate, TaskRole, TaskStatus } from "@misakacloud/opencode-mux-core"
 import type {
   ErrorResponse,
@@ -9,6 +9,8 @@ import type {
   HistoryPreviewResponse,
   InputBody,
   LogsResponse,
+  MuxSessionView,
+  TaskView,
   PruneBody,
   PruneResponse,
   RestartTaskBody,
@@ -172,6 +174,10 @@ export interface ListTasksParams {
 }
 
 export interface MuxClient {
+  listSessions: () => Promise<{ sessions: MuxSessionView[] }>
+  closeMuxSession: (session: MuxSessionView) => Promise<{ removed: number }>
+  closeEmptySession: (session: MuxSessionView) => Promise<{ removed: number }>
+  cleanSucceeded: (tasks: TaskView[]) => Promise<HistoryCleanResponse>
   health: () => Promise<HealthResponse>
   listTasks: (params?: ListTasksParams) => Promise<TasksResponse>
   runBuild: (body: RunBuildBody) => Promise<RunBuildHttpResponse>
@@ -198,16 +204,16 @@ export function splitHistoryCleanBatches(
   if (body.includeShell !== undefined) base.includeShell = body.includeShell
   if (body.retentionDays !== undefined) base.retentionDays = body.retentionDays
 
-  if (body.candidates.length === 0) {
-    return [{ ...base, candidates: [] }]
-  }
+  return splitCandidates(body.candidates, base, maxBytes)
+}
 
+function splitCandidates<T extends object>(candidates: HistoryCandidate[], base: T, maxBytes: number) {
   const baseBytes = utf8Encoder.encode(JSON.stringify({ ...base, candidates: [] })).length
-  const batches: HistoryCleanBody[] = []
+  const batches: (T & { candidates: HistoryCandidate[] })[] = []
   let current: HistoryCandidate[] = []
   let currentBytes = baseBytes
 
-  for (const item of body.candidates) {
+  for (const item of candidates) {
     const candidate: HistoryCandidate = {
       id: item.id,
       updatedAt: item.updatedAt,
@@ -224,7 +230,7 @@ export function splitHistoryCleanBatches(
       currentBytes = nextBytes
     }
   }
-  if (current.length > 0) {
+  if (current.length > 0 || !batches.length) {
     batches.push({ ...base, candidates: current })
   }
   return batches
@@ -251,7 +257,9 @@ function parseJsonBody<T>(raw: string, status: number): T {
   }
 }
 
-export function createMuxClient(host: HostClient): MuxClient {
+export type JsonServiceRequest = (request: GuestServiceRequest & { responseType?: "text" }) => Promise<{ status: number; body: string }>
+
+export function createMuxClient(host: { serviceRequest: JsonServiceRequest }): MuxClient {
   async function requestJson<T>(
     method: "GET" | "POST" | "DELETE",
     path: string,
@@ -287,7 +295,36 @@ export function createMuxClient(host: HostClient): MuxClient {
     return parseJsonBody<T>(result.body, result.status)
   }
 
+  async function cleanBatches(path: string, batches: { candidates: HistoryCandidate[] }[]) {
+    const aggregated: HistoryCleanResponse = { removed: [], skipped: [], failed: [] }
+    for (const [index, body] of batches.entries()) {
+      try {
+        const res = await withNotFoundFallback(
+          () => requestJson<HistoryCleanResponse>("POST", path, { body, requireBody: true }),
+          "当前本地服务不支持清理历史，请重启服务后重试",
+        )
+        aggregated.removed.push(...res.removed)
+        aggregated.skipped.push(...res.skipped)
+        aggregated.failed.push(...res.failed)
+      } catch (error) {
+        if (index > 0) throw new HistoryCleanPartialError(error, aggregated)
+        throw error
+      }
+    }
+    return aggregated
+  }
+
+  function closeSessionAt(path: string, { name, panes }: MuxSessionView) {
+    return requestJson<{ removed: number }>("POST", path, {
+      body: { name, paneIds: panes.map(pane => pane.paneId) }, requireBody: true,
+    })
+  }
+
   return {
+    listSessions: () => requestJson("GET", "/sessions", { requireBody: true }),
+    closeMuxSession: session => closeSessionAt("/sessions/close", session),
+    closeEmptySession: session => closeSessionAt("/sessions/close-empty", session),
+    cleanSucceeded: tasks => cleanBatches("/sessions/clean-succeeded", splitCandidates(tasks, {}, HISTORY_CLEAN_MAX_BODY_BYTES)),
     health: () => requestJson<HealthResponse>("GET", "/health"),
     listTasks: (params) =>
       requestJson<TasksResponse>("GET", "/tasks", {
@@ -317,6 +354,7 @@ export function createMuxClient(host: HostClient): MuxClient {
     prune: (body = {}) => {
       const payload: PruneBody = {}
       if (body.cwd && body.cwd.trim()) payload.cwd = body.cwd
+      if (body.sessionId !== undefined) payload.sessionId = body.sessionId
       if (body.role) payload.role = body.role
       return requestJson<PruneResponse>("POST", "/prune", { body: payload })
     },
@@ -329,27 +367,7 @@ export function createMuxClient(host: HostClient): MuxClient {
         "当前本地服务不支持清理历史，请重启服务后重试",
       )
     },
-    cleanHistory: async (body) => {
-      const batches = splitHistoryCleanBatches(body)
-      const aggregated: HistoryCleanResponse = { removed: [], skipped: [], failed: [] }
-      for (let index = 0; index < batches.length; index++) {
-        try {
-          const res = await withNotFoundFallback(
-            () => requestJson<HistoryCleanResponse>("POST", "/history/clean", { body: batches[index], requireBody: true }),
-            "当前本地服务不支持清理历史，请重启服务后重试",
-          )
-          aggregated.removed.push(...res.removed)
-          aggregated.skipped.push(...res.skipped)
-          aggregated.failed.push(...res.failed)
-        } catch (error) {
-          if (index > 0) {
-            throw new HistoryCleanPartialError(error, aggregated)
-          }
-          throw error
-        }
-      }
-      return aggregated
-    },
+    cleanHistory: body => cleanBatches("/history/clean", splitHistoryCleanBatches(body)),
   }
 }
 

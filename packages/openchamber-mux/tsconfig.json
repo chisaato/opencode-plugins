@@ -4,6 +4,6 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["node", "bun"]
   },
-  "include": ["service/**/*", "panel/**/*.ts", "status/**/*.ts", "src/**/*", "scripts/**/*", "test/**/*"],
+  "include": ["service/**/*", "page/**/*.ts", "panel/**/*.ts", "status/**/*.ts", "src/**/*", "scripts/**/*", "test/**/*"],
   "exclude": ["node_modules", "panel/main.js", "status/main.js", "service/main.js", "opencode-plugin/**/*"]
 }

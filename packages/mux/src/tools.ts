@@ -99,7 +99,10 @@ function paneText(pane: { paneId: string; sessionName: string; windowIndex: numb
 }
 
 /** 创建 V2 工具；宿主负责按 JSON Schema 校验入参。 */
-export function createMuxTools(manager: ToolManager, projectDirectory: string, defaults: MuxToolDefaults = {}) {
+export function createMuxTools(
+  manager: ToolManager, projectDirectory: string, defaults: MuxToolDefaults = {},
+  track?: (task: ManagedTask) => void,
+) {
   const workingDirectory = (directory?: string) => resolve(projectDirectory, directory ?? ".")
   const origin = (context?: ToolContext) => ({ source: "ai" as const, sessionId: context?.sessionID })
   const attach = async (task: ManagedTask): Promise<AttachedTask> => ({
@@ -161,19 +164,26 @@ export function createMuxTools(manager: ToolManager, projectDirectory: string, d
   }
 
   return [
-    tool<BuildInput>("mux_run_build", "运行构建或测试；返回退出状态与日志，保留 pane 供人工查看或重试。",
-      schema({ name, command, cwd, logPath, wait: bool("是否等待命令退出；默认 true。"), timeoutMs, tailLines }, ["name", "command"]),
+    tool<BuildInput>("mux_run_build", "运行构建或测试；后台运行或等待超时后，支持通知时会将命令退出结果送回本会话，无需轮询。",
+      schema({
+        name, command, cwd, logPath, wait: bool("是否等待命令退出；默认 true。"),
+        keepShellOnExit: bool("命令退出后是否保留交互式 shell 供人工接管；默认 false，仅在显式需要交互接管时开启。"),
+        timeoutMs, tailLines,
+      }, ["name", "command"]),
       async ({ cwd, timeoutMs, tailLines, ...input }, context) => {
         const result = await manager.runBuild({
           ...input, cwd: workingDirectory(cwd), ...origin(context),
           timeoutMs: timeoutMs ?? defaults.defaultTimeoutMs,
           tailLines: tailLines ?? defaults.defaultTailLines,
         })
+        const pending = (input.wait === false || result.timedOut) && result.task.status === "running"
+        if (pending) track?.(result.task)
         const info = await attach(result.task)
         return report([
           taskText(info),
           `exitCode=${info.exitCode ?? "未取得"} timedOut=${result.timedOut}`,
           result.timedOut && "等待构建超时；pane 不会被终止，可人工附加查看或重试。",
+          pending && track && result.task.runId && "已监听本次命令退出，结果将回传本会话，无需轮询。人工中断或重启不通知。",
           (input.wait === false || result.timedOut) && `这是${input.wait === false ? "启动" : "等待"}快照，不会自动进入宿主后台命令列表。任务 ID=${info.id}；后续查询 mux_list ${JSON.stringify({ cwd: info.cwd })}、mux_logs ${JSON.stringify({ id: info.id })}；attachCommand=${info.attachCommand}。工具须由宿主授权。`,
           result.tail && `日志尾部（${info.logPath ? `pane 输出 + 日志文件 ${info.logPath}` : paneSource.label}）：\n${result.tail}`,
         ].filter(Boolean).join("\n"), { ...info, ok: result.ok, timedOut: result.timedOut, tail: result.tail })
@@ -189,6 +199,9 @@ export function createMuxTools(manager: ToolManager, projectDirectory: string, d
           ...input, action, cwd: workingDirectory(cwd), ...origin(context),
           timeoutMs: timeoutMs ?? defaults.defaultTimeoutMs,
         })
+        if ((action === "start" || action === "restart") && !result.reused && result.task?.status === "running") {
+          track?.(result.task)
+        }
         return actionReport(`服务 ${action}`, result, tailLines ?? defaults.defaultTailLines ?? 30, action === "remove" && result.ok)
       }),
     tool<Selector & { command?: string; mode?: "respawn" | "input"; tailLines?: number }>("mux_restart", "按 ID 或无歧义的名称重启已有构建或服务，可替换命令。mode=input 时不重建 pane，在当前 shell 发 Ctrl+C 并输入命令原地重启。",
@@ -197,6 +210,7 @@ export function createMuxTools(manager: ToolManager, projectDirectory: string, d
         const found = await resolveTask(selector)
         if (found.error) return found.error
         const result = await manager.restartTask(found.task.id, { command, mode, ...origin(context) })
+        if (mode !== "input" && result.task?.status === "running") track?.(result.task)
         return actionReport("重启任务", result, tailLines ?? defaults.defaultTailLines ?? 30)
       }),
     tool<Selector & { lines?: number }>("mux_logs", "按 ID 或无歧义的名称抓取任务日志。",

@@ -53,12 +53,45 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
     }
   })
 
+  it("records AI run exits once independently of retained shells and human reruns", async () => {
+    for (const keepShellOnExit of [false, true]) {
+      const result = await manager.runBuild({
+        cwd: dir, name: `run-proof-${keepShellOnExit}`, source: "ai", sessionId: "ses_proof",
+        command: "printf 'original-run\\n'; exit 42", keepShellOnExit, timeoutMs: 4_000,
+      })
+      expect(result.task.runId).toBeDefined()
+      expect(result.task.exitCode).toBe(42)
+      expect(await manager.readRunExit(result.task)).toEqual({ exitCode: 42, interrupted: false })
+      if (keepShellOnExit) {
+        await manager.sendInput(result.task.id, "echo human-rerun; false", { enter: true })
+        await vi.waitFor(async () => expect(await manager.captureLogs(result.task.id)).toContain("human-rerun"))
+        expect(await manager.readRunExit(result.task)).toEqual({ exitCode: 42, interrupted: false })
+      }
+      await manager.removeTask(result.task.id)
+    }
+  })
+
+  it("records Ctrl+C even when the original AI command gracefully returns zero", async () => {
+    for (const keepShellOnExit of [false, true]) {
+      const ready = join(dir, `interrupt-ready-${keepShellOnExit}`)
+      const { task } = await manager.runBuild({
+        cwd: dir, name: `interrupt-proof-${keepShellOnExit}`, source: "ai", sessionId: "ses_proof",
+        command: `trap 'exit 0' INT; touch '${ready}'; while :; do sleep 0.1; done`,
+        keepShellOnExit, wait: false,
+      })
+      await vi.waitFor(async () => expect(await readFile(ready, "utf8")).toBe(""))
+      expect((await tmux("send-keys", "-t", task.paneId, "C-c")).exitCode).toBe(0)
+      await vi.waitFor(async () => expect(await manager.readRunExit(task)).toEqual({ exitCode: 0, interrupted: true }))
+      await manager.removeTask(task.id)
+    }
+  })
+
   it("binds explicit logs to creation cwd, preserves failures through file loss and rotation", async () => {
     const result = await manager.runBuild({
       name: "redirected", cwd: dir, command: "printf 'external-only\\n' > explicit.log; exit 42",
       logPath: "explicit.log", sessionId: "ses_log", source: "ai", timeoutMs: 4_000,
     })
-    expect(result.task).toMatchObject({ logPath: join(dir, "explicit.log"), exitCode: 42, status: "failed", shell: true })
+    expect(result.task).toMatchObject({ logPath: join(dir, "explicit.log"), exitCode: 42, status: "failed" })
     expect(result.tail).toContain("external-only")
     const logs = await manager.readLogs(result.task.id, 2)
     expect(logs).toMatchObject({ sources: [{ kind: "pane" }, { kind: "file", path: join(dir, "explicit.log") }] })
@@ -89,8 +122,8 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
     expect(await manager.listTasks()).toContainEqual(expect.objectContaining({ cwd: worktree }))
     await vi.waitFor(async () => {
       expect(await manager.listTasks({ cwd })).toEqual(expect.arrayContaining([
-        expect.objectContaining({ id: first.task.id, status: "succeeded", shell: true }),
-        expect.objectContaining({ id: second.task.id, status: "failed", exitCode: 7, shell: true }),
+        expect.objectContaining({ id: first.task.id, status: "succeeded" }),
+        expect.objectContaining({ id: second.task.id, status: "failed", exitCode: 7 }),
       ]))
     })
     expect(await manager.captureLogs(first.task.id)).toContain("first")
@@ -105,7 +138,7 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
     })
     expect(tee.task).toMatchObject({ status: "failed", exitCode: 42 })
     const detached = await manager.runBuild({ cwd: dir, name: "detached", command: "sleep 1 </dev/null >/dev/null 2>&1 &" })
-    expect(detached.task).toMatchObject({ status: "succeeded", exitCode: 0, shell: true })
+    expect(detached.task).toMatchObject({ status: "succeeded", exitCode: 0 })
   })
 
   it("adopts a manual pane and restarts by input without replacing its shell", async () => {
@@ -147,7 +180,7 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
   })
 
   it("keeps fast exit panes and metadata, capturing both exit 0 and exit 42 output", async () => {
-    const options = { cwd: dir, name: "fast build", sessionId: "ses_real", timeoutMs: 4_000 }
+    const options = { cwd: dir, name: "fast build", sessionId: "ses_real", timeoutMs: 4_000, keepShellOnExit: true }
     const first = await manager.runBuild({ ...options, command: "printf 'hello-fast\\n'; exit 0" })
     expect(first).toMatchObject({
       ok: true, timedOut: false, tail: expect.stringContaining("hello-fast"), task: { status: "succeeded", exitCode: 0, shell: true },
@@ -171,7 +204,7 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
     const cwd = join(dir, "history-project")
     await mkdir(cwd)
     const project = { cwd, retentionDays: 0 }
-    const { task: shell } = await manager.runBuild({ cwd, name: "shell", command: "exit 0", timeoutMs: 4_000 })
+    const { task: shell } = await manager.runBuild({ cwd, name: "shell", command: "exit 0", timeoutMs: 4_000, keepShellOnExit: true })
     expect(shell).toMatchObject({ status: "succeeded", shell: true })
     const { task: running } = await manager.runBuild({ cwd, name: "running", command: "exec sleep 30", wait: false })
     const { task: lost } = await manager.runBuild({ cwd, name: "lost", command: "exec sleep 30", wait: false })
@@ -258,12 +291,12 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
     })
     expect(Date.now() - before).toBeLessThan(2_500)
     expect(result).toMatchObject({
-      ok: false, timedOut: false, tail: expect.stringContaining("signalled"), task: { status: "failed", exitCode: 42, shell: true },
+      ok: false, timedOut: false, tail: expect.stringContaining("signalled"), task: { status: "failed", exitCode: 42 },
     })
   })
 
   it("保留失败任务的交互 shell，接受未提交输入，并仅为 mux 会话设置 Byobu 键位", async () => {
-    const { task } = await manager.runBuild({ cwd: dir, name: "failed shell", command: "false" })
+    const { task } = await manager.runBuild({ cwd: dir, name: "failed shell", command: "false", keepShellOnExit: true })
     expect((await manager.listTasks({ name: task.name }))[0]).toMatchObject({ status: "failed", exitCode: 1, shell: true })
     const marker = join(dir, "exit", `p${task.paneId.slice(1)}_${task.id}_${task.panePid}.txt`)
     expect(await readFile(marker, "utf8")).toBe("1\n")
@@ -306,8 +339,8 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
   it("exit 清理非当前窗口，Ctrl+D 关闭最后一个窗口并允许 prune 清理哨兵", async () => {
     const cwd = join(dir, "shell-cleanup")
     await mkdir(cwd)
-    const { task: first } = await manager.runBuild({ cwd, name: "exit", command: "false" })
-    const { task: last } = await manager.runBuild({ cwd, name: "eof", command: "true" })
+    const { task: first } = await manager.runBuild({ cwd, name: "exit", command: "false", keepShellOnExit: true })
+    const { task: last } = await manager.runBuild({ cwd, name: "eof", command: "true", keepShellOnExit: true })
     const markers = [first, last].map((task) => join(dir, "exit", `p${task.paneId.slice(1)}_${task.id}_${task.panePid}.txt`))
     expect(await Promise.all(markers.map((marker) => readFile(marker, "utf8")))).toEqual(["1\n", "0\n"])
     for (const { id, paneId } of [first, last]) {
@@ -341,7 +374,7 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
   it("mux_restart 为 hook 已清理的任务新建窗口，保留任务 ID", async () => {
     const cwd = join(dir, "restart-cleanup")
     await mkdir(cwd)
-    const { task: old } = await manager.runBuild({ cwd, name: "rebuild", command: "false" })
+    const { task: old } = await manager.runBuild({ cwd, name: "rebuild", command: "false", keepShellOnExit: true })
     const { task: sibling } = await manager.runBuild({ cwd, name: "sibling", command: "sleep 30", wait: false })
     await vi.waitFor(async () => expect(await manager.captureLogs(old.id)).toContain("mux-test>"))
     expect((await tmux("send-keys", "-t", old.paneId, "exit", "Enter")).exitCode).toBe(0)
@@ -402,7 +435,7 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
   it("默认主题覆盖首窗、受管新窗和模拟 F2 新窗，并原样移植 root 鼠标绑定", async () => {
     const cwd = join(dir, "theme-powerline")
     await mkdir(cwd)
-    const { task } = await manager.runBuild({ cwd, name: "theme", command: "sleep 30", wait: false })
+    const { task } = await manager.runBuild({ cwd, name: "theme", command: "sleep 30", wait: false, keepShellOnExit: true })
     const { task: managed } = await manager.runBuild({ cwd, name: "managed theme", command: "sleep 30", wait: false })
     const session = task.muxSession
     const sessionOptions = {
@@ -480,6 +513,49 @@ describe.skipIf(absent)("real tmux on an isolated socket", () => {
       "WheelUpPane", "WheelDownPane", "MouseDrag1Pane", "MouseDrag1Border"]) {
       expect(keys.stdout).toMatch(new RegExp(`\\b${key}\\s`))
     }
+  })
+
+  it("按 role 区分 keepShellOnExit 默认策略，并支持 runBuild 单次覆盖", async () => {
+    const cwd = join(dir, "role-policy")
+    await mkdir(cwd)
+    const defaultBuild = await manager.runBuild({ cwd, name: "default-build", command: "printf 'no-shell\\n'; exit 7" })
+    expect(defaultBuild.task).toMatchObject({ status: "failed", exitCode: 7 })
+    expect(defaultBuild.task.shell).toBeUndefined()
+    const deadPane = (await createMuxClient(backend, runner).listPanes()).find((p) => p.paneId === defaultBuild.task.paneId)
+    expect(deadPane).toMatchObject({ paneDead: true, exitCode: 7 })
+    expect((await tmux("show-hooks", "-p", "-t", defaultBuild.task.paneId, "pane-died")).stdout.trim()).toBe("")
+
+    const optedInBuild = await manager.runBuild({ cwd, name: "optin-build", command: "printf 'with-shell\\n'; exit 0", keepShellOnExit: true })
+    expect(optedInBuild.task).toMatchObject({ status: "succeeded", exitCode: 0, shell: true })
+    expect((await tmux("show-hooks", "-p", "-t", optedInBuild.task.paneId, "pane-died")).stdout).toContain("pane-died[100]")
+
+    const svc = await manager.serviceAction({ cwd, name: "svc", action: "start", command: "printf 'svc-up\\n'; exec sleep 30" })
+    await vi.waitFor(async () => expect(await manager.captureLogs(svc.task!.id)).toContain("svc-up"))
+    const stopped = await manager.serviceAction({ cwd, name: "svc", action: "stop" })
+    expect(stopped.task).toMatchObject({ status: "stopped", exitCode: 130, shell: true })
+  })
+
+  it("maxRetainedBuildPanes 按 updatedAt 升序清理最旧已完成 build，保留 running、service 和其他项目 pane", async () => {
+    const cwd = join(dir, "lru-project")
+    const otherCwd = join(dir, "lru-other")
+    await mkdir(cwd)
+    await mkdir(otherCwd)
+    const lru = createMuxManager({ backend, runner, stateDir: dir, pollIntervalMs: 30, maxRetainedBuildPanes: 2 })
+    const { task: svc } = await lru.serviceAction({ cwd, name: "svc", action: "start", command: "exec sleep 30" })
+    const { task: running } = await lru.runBuild({ cwd, name: "running", command: "exec sleep 30", wait: false })
+    const { task: other } = await lru.runBuild({ cwd: otherCwd, name: "other", command: "exit 0" })
+    const { task: b1 } = await lru.runBuild({ cwd, name: "b1", command: "exit 0" })
+    const { task: b2 } = await lru.runBuild({ cwd, name: "b2", command: "exit 1" })
+    const { task: b3 } = await lru.runBuild({ cwd, name: "b3", command: "exit 0" })
+
+    const tasks = await lru.listTasks()
+    expect(tasks.some((t) => t.id === b1.id)).toBe(false)
+    expect(tasks.map((t) => t.id)).toEqual(expect.arrayContaining([svc!.id, running.id, other.id, b2.id, b3.id]))
+    const livePanes = await createMuxClient(backend, runner).listPanes()
+    expect(livePanes.some((p) => p.paneId === b1.paneId)).toBe(false)
+    expect(livePanes.some((p) => p.paneId === b2.paneId)).toBe(true)
+    expect(livePanes.some((p) => p.paneId === running.paneId)).toBe(true)
+    expect(livePanes.some((p) => p.paneId === svc!.paneId)).toBe(true)
   })
 })
 
@@ -585,7 +661,7 @@ it.skipIf(absent || !zshBin || process.platform === "win32")("isolates zsh histo
     ].join("\n"))
     await writeFile(config, `set-option -g default-shell ${zshBin}\nset-option -g mouse off\n`)
 
-    const manager = createMuxManager({ backend: { kind: "tmux", socketName }, runner, stateDir: dir, pollIntervalMs: 30 })
+    const manager = createMuxManager({ backend: { kind: "tmux", socketName }, runner, stateDir: dir, pollIntervalMs: 30, keepShellOnExit: true })
     const { task } = await manager.runBuild({ cwd, name: "zsh-hist", command: "echo mux-ran-cmd", timeoutMs: 5_000 })
     await vi.waitFor(async () => expect(await manager.captureLogs(task.id)).toContain("zsh-mux>"))
 
@@ -613,6 +689,25 @@ it.skipIf(absent || !zshBin || process.platform === "win32")("isolates zsh histo
 
     await manager.closeSession({ cwd })
     expect(await readdir(join(dir, "history"))).toEqual([])
+
+    const minimalMgr = createMuxManager({
+      backend: { kind: "tmux", socketName }, runner, stateDir: dir, pollIntervalMs: 30,
+      keepShellOnExit: true, shellRcMode: "minimal",
+    })
+    await writeFile(join(dir, ".zshrc"), [
+      "export USER_RC_LOADED=yes",
+      'PS1="user-rc> "',
+      "",
+    ].join("\n"))
+    const { task: minTask } = await minimalMgr.runBuild({ cwd, name: "zsh-minimal", command: "echo min-ran-cmd", timeoutMs: 5_000 })
+    await vi.waitFor(async () => expect(await minimalMgr.captureLogs(minTask.id)).toMatch(/[%#]$/m))
+    await minimalMgr.sendInput(minTask.id, 'echo "mux=$OPENCODE_MUX user=${USER_RC_LOADED:-no}"; fc -l 1', { enter: true })
+    await vi.waitFor(async () => {
+      const logs = await minimalMgr.captureLogs(minTask.id)
+      expect(logs).toContain("mux=1 user=no")
+      expect(logs).toContain("echo min-ran-cmd")
+    })
+    await minimalMgr.closeSession({ cwd })
   } finally {
     try {
       const result = await tmux("kill-server")

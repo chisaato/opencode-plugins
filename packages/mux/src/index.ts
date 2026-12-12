@@ -2,14 +2,16 @@ import { resolve } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createMuxManager, type MuxManagerOptions } from "@misakacloud/opencode-mux-core"
 import { createMuxTools, MAX_MUX_INTEGER, type MuxToolDefaults } from "./tools"
+import { createRunNotifications } from "./notifications"
 
 export { createMuxTools } from "./tools"
 export type { MuxToolDefaults } from "./tools"
 
 type MuxPluginOptions = Pick<MuxManagerOptions,
-  "preferred" | "socketName" | "stateDir" | "keepShellOnExit" | "byobuKeys" | "statusTheme"> & MuxToolDefaults
+  "preferred" | "socketName" | "stateDir" | "keepShellOnExit" | "shellRcMode" | "maxRetainedBuildPanes" | "byobuKeys" | "statusTheme"> & MuxToolDefaults
 type MuxPluginContext = {
   tool: Pick<Plugin.Context["tool"], "transform">
+  session?: Pick<Plugin.Context["session"], "synthetic">
   location?: { directory?: string }
   options?: unknown
 }
@@ -30,7 +32,10 @@ export function parseMuxOptions(options: unknown): MuxPluginOptions {
     preferred: values.preferred === "tmux" || values.preferred === "psmux" ? values.preferred : undefined,
     socketName: nonEmptyString(values.socketName),
     stateDir: nonEmptyString(values.stateDir),
-    keepShellOnExit: typeof values.keepShellOnExit === "boolean" ? values.keepShellOnExit : undefined,
+    keepShellOnExit: typeof values.keepShellOnExit === "boolean" || values.keepShellOnExit === "service"
+      ? values.keepShellOnExit : undefined,
+    shellRcMode: values.shellRcMode === "user" || values.shellRcMode === "minimal" ? values.shellRcMode : undefined,
+    maxRetainedBuildPanes: nonNegativeInteger(values.maxRetainedBuildPanes),
     byobuKeys: typeof values.byobuKeys === "boolean" ? values.byobuKeys : undefined,
     statusTheme: values.statusTheme === "powerline" || values.statusTheme === "ascii" || values.statusTheme === "off"
       ? values.statusTheme : undefined,
@@ -44,17 +49,23 @@ export const MuxPlugin = {
   id: "opencode-mux",
   async setup(ctx: MuxPluginContext) {
     const cwd = resolve(ctx.location?.directory ?? process.cwd())
-    const { preferred, socketName, stateDir, keepShellOnExit, byobuKeys, statusTheme, ...defaults } = parseMuxOptions(ctx.options)
+    const {
+      preferred, socketName, stateDir, keepShellOnExit, shellRcMode, maxRetainedBuildPanes, byobuKeys, statusTheme,
+      ...defaults
+    } = parseMuxOptions(ctx.options)
     const manager = createMuxManager({
-      preferred, socketName, stateDir: stateDir && resolve(cwd, stateDir), keepShellOnExit, byobuKeys, statusTheme,
+      preferred, socketName, stateDir: stateDir && resolve(cwd, stateDir),
+      keepShellOnExit, shellRcMode, maxRetainedBuildPanes, byobuKeys, statusTheme,
     })
-    const tools = createMuxTools(manager, cwd, defaults)
+    const notifications = ctx.session && createRunNotifications(manager, ctx.session)
+    const tools = createMuxTools(manager, cwd, defaults, notifications?.track)
 
     await ctx.tool.transform((editor) => {
       for (const tool of tools) {
         if (!editor.list().some((entry) => entry.name === tool.name)) editor.add(tool)
       }
     })
+    return notifications?.dispose
   },
 } satisfies Plugin.Plugin
 

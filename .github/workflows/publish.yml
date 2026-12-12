@@ -73,11 +73,11 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Test
-        run: bun run test
-
       - name: Build openchamber-mux
         run: bun run --filter ./packages/openchamber-mux build
+
+      - name: Test
+        run: bun run test
 
       - name: Check openchamber-mux guest
         run: bun run --filter ./packages/openchamber-mux check:guest
@@ -108,6 +108,7 @@ jobs:
         with:
           name: openchamber-mux-dist
           path: |
+            packages/openchamber-mux/page/main.js
             packages/openchamber-mux/panel/main.js
             packages/openchamber-mux/status/main.js
             packages/openchamber-mux/service/main.js
@@ -165,7 +166,7 @@ jobs:
           fi
           cd "packages/${DIR}"
           if [ "$DIR" = "openchamber-mux" ]; then
-            for f in panel/main.js status/main.js service/main.js opencode-plugin/index.js; do
+            for f in page/main.js panel/main.js status/main.js service/main.js opencode-plugin/index.js; do
               if [ ! -f "$f" ]; then
                 echo "拒绝发布: 缺少构建产物 packages/${DIR}/${f}" >&2
                 exit 1

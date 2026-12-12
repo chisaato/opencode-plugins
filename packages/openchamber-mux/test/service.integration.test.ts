@@ -7,9 +7,10 @@ import { join } from "node:path"
 import { createCommandRunner, createMuxManager } from "@misakacloud/opencode-mux-core"
 import { describe, expect, it } from "vitest"
 import { createServiceServer } from "../service/app"
+import type { MuxSessionView } from "../src/types"
 
 describe.skipIf(spawnSync("tmux", ["-V"]).status !== 0)("real HTTP and tmux visibility", () => {
-  it("shares state, reports config mismatches, and reads declared redirected logs without altering exit state", async () => {
+  it("shares task state and logs, cleans only successful AI panes and closes exact sessions", async () => {
     const dir = await mkdtemp(join(tmpdir(), "mux-http-"))
     const socketName = `mux-http-${randomUUID()}`
     const run = createCommandRunner()
@@ -30,6 +31,9 @@ describe.skipIf(spawnSync("tmux", ["-V"]).status !== 0)("real HTTP and tmux visi
       expect(response.status).toBe(200)
       return response.json()
     }
+    const post = (path: string, body: object) => fetch(`http://127.0.0.1:${address.port}${path}`, {
+      method: "POST", headers: { Authorization: "Bearer local-test" }, body: JSON.stringify(body),
+    })
     try {
       const result = await manager.runBuild({
         cwd: dir, name: "redirected", command: "echo http-log > output.log; exit 7",
@@ -50,7 +54,36 @@ describe.skipIf(spawnSync("tmux", ["-V"]).status !== 0)("real HTTP and tmux visi
       expect(health).toMatchObject({ stateDir: manager.stateDir, backend: { kind: "tmux", socketName }, capabilities: { residentShell: true } })
       const mismatched = createMuxManager({ backend, runner, stateDir: join(dir, "different") })
       expect(health.stateDir).not.toBe(mismatched.stateDir)
-      expect((await manager.listPanes()).find((pane) => pane.taskId === result.task.id)).toMatchObject({ paneDead: false })
+      expect((await manager.listPanes()).find((pane) => pane.taskId === result.task.id)).toMatchObject({ paneDead: true })
+
+      const ok = await manager.runBuild({
+        cwd: dir, name: "success", command: "exit 0", source: "ai", sessionId: "ses_http",
+      })
+      const manual = await runner("tmux", ["-L", socketName, "new-session", "-d", "-s", "manual", "sleep 60"])
+      expect(manual.exitCode).toBe(0)
+      const sessions = async (): Promise<MuxSessionView[]> => (await get("/sessions")).sessions
+      const overview = await sessions()
+      expect(overview.map(s => s.name)).toEqual(expect.arrayContaining(["manual", ok.task.muxSession]))
+      const panes = overview.find(s => s.name === ok.task.muxSession)!.panes
+      expect(panes.filter(p => p.cleanable).map(p => p.paneId)).toEqual([ok.task.paneId])
+      const snapshot = { name: ok.task.muxSession, paneIds: panes.map(p => p.paneId) }
+      const live = await runner("tmux", ["-L", socketName, "new-window", "-d", "-P", "-F", "#{pane_id}",
+        "-t", `${snapshot.name}:`, "sleep 60"])
+      expect(live.exitCode).toBe(0)
+      const mixed = { name: snapshot.name, paneIds: [...snapshot.paneIds, live.stdout.trim()] }
+      expect((await post("/sessions/close-empty", mixed)).status).toBe(409)
+      expect((await runner("tmux", ["-L", socketName, "kill-pane", "-t", live.stdout.trim()])).exitCode).toBe(0)
+      const cleaned = await post("/sessions/clean-succeeded", { candidates: panes.map(p => p.task) })
+      expect(await cleaned.json()).toEqual({ removed: [ok.task.id], skipped: [result.task.id], failed: [] })
+      expect((await post("/sessions/close", snapshot)).status).toBe(409)
+      const close = await post("/sessions/close-empty", { name: snapshot.name, paneIds: [result.task.paneId] })
+      expect(await close.json()).toEqual({ removed: 1 })
+      const remaining = await sessions()
+      expect(remaining.map(s => s.name)).toEqual(["manual"])
+      const manualClose = await post("/sessions/close", { name: "manual", paneIds: remaining[0].panes.map(p => p.paneId) })
+      expect(await manualClose.json()).toEqual({ removed: 0 })
+      expect(await sessions()).toEqual([])
+      expect(await manager.listTasks()).toEqual([])
     } finally {
       const closed = new Promise<void>((done) => server.close(() => done()))
       server.closeAllConnections()

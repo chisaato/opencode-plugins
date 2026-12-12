@@ -31,11 +31,11 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Test
-        run: bun run test
-
       - name: Build openchamber-mux
         run: bun run --filter ./packages/openchamber-mux build
+
+      - name: Test
+        run: bun run test
 
       - name: Check openchamber-mux guest
         run: bun run --filter ./packages/openchamber-mux check:guest
