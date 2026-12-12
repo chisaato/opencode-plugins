@@ -73,8 +73,8 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Build openchamber-mux
-        run: bun run --filter ./packages/openchamber-mux build
+      - name: Build OpenChamber bundles for UI tests
+        run: bun run --filter './packages/openchamber-*' build
 
       - name: Test
         run: bun run test
