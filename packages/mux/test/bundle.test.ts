@@ -2,15 +2,22 @@ import { execFileSync } from "node:child_process"
 import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import ts from "typescript"
 import { expect, it } from "vitest"
 
 it("Node ESM 包只导入 node:*，可在不加载 OpenCode SDK 的情况下注册工具", () => {
   const cwd = fileURLToPath(new URL("..", import.meta.url))
   const bundle = execFileSync("bun", ["build", "./src/index.ts", "--target=node", "--format=esm"], { cwd, encoding: "utf8" })
-  const { importedFiles } = ts.preProcessFile(bundle, true, true)
+  const importedFiles = JSON.parse(execFileSync("bun", ["--eval", `
+import { readFileSync } from "node:fs";
+const source = readFileSync(0, "utf8");
+const imports = new Bun.Transpiler({ loader: "js" }).scanImports(source);
+console.log(JSON.stringify(imports.map(({ path }) => path)));`], {
+    cwd,
+    encoding: "utf8",
+    input: bundle,
+  })) as string[]
   expect(importedFiles.length).toBeGreaterThan(0)
-  expect(importedFiles.every(({ fileName }) => fileName.startsWith("node:"))).toBe(true)
+  expect(importedFiles.every((fileName) => fileName.startsWith("node:"))).toBe(true)
   expect(bundle).not.toContain("@opencode/plugin")
 
   const toolNames = execFileSync(process.execPath, ["--input-type=module", "--eval", `

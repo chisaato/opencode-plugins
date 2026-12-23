@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { methods } from "@agentclientprotocol/sdk/unstable";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildBillionContextLaunchConfig,
@@ -62,7 +63,7 @@ describe("510K context limit & mid-chat history backfill", () => {
     expect(midSwitch.priorHistoryText).toContain("[Assistant]\ndeepseek answer");
     expect(midSwitch.userBlocks).toEqual([{ type: "text", text: "continue with agy" }]);
 
-    const huge = "x".repeat(60_000);
+    const huge = "x".repeat(180_000);
     const truncated = extractAgyPromptFromV3([
       { role: "user", content: [{ type: "text", text: huge }] },
       { role: "assistant", content: [{ type: "text", text: "tail-marker" }] },
@@ -72,6 +73,35 @@ describe("510K context limit & mid-chat history backfill", () => {
     expect(truncated.priorHistoryText).toContain("tail-marker");
   });
 });
+
+function mockConnection(handlers: {
+  loadSession?: (params: unknown) => Promise<unknown>;
+  newSession?: (params: unknown) => Promise<unknown>;
+  prompt?: (params: unknown) => Promise<unknown>;
+  setSessionConfigOption?: (params: unknown) => Promise<unknown>;
+}) {
+  return {
+    agent: {
+      request: vi.fn(async (method: string, params: unknown) => {
+        if (method === methods.agent.session.load && handlers.loadSession) {
+          return handlers.loadSession(params);
+        }
+        if (method === methods.agent.session.new && handlers.newSession) {
+          return handlers.newSession(params);
+        }
+        if (method === methods.agent.session.prompt && handlers.prompt) {
+          return handlers.prompt(params);
+        }
+        if (method === methods.agent.session.setConfigOption && handlers.setSessionConfigOption) {
+          return handlers.setSessionConfigOption(params);
+        }
+        return undefined;
+      }),
+      notify: vi.fn(async () => {}),
+    },
+    close: vi.fn(),
+  };
+}
 
 describe("AgySessionBindingStore & AgyAcpClient loadSession", () => {
   it("persists and loads session mappings safely", async () => {
@@ -104,7 +134,7 @@ describe("AgySessionBindingStore & AgyAcpClient loadSession", () => {
       closed: false,
       child: { exitCode: null },
       initResponse: { agentCapabilities: { loadSession: true } },
-      connection: { loadSession, newSession, prompt, setSessionConfigOption: vi.fn() },
+      connection: mockConnection({ loadSession, newSession, prompt, setSessionConfigOption: vi.fn() }),
     });
 
     await client.prompt([{ type: "text", text: "next question" }], {
@@ -140,7 +170,7 @@ describe("AgySessionBindingStore & AgyAcpClient loadSession", () => {
       closed: false,
       child: { exitCode: null },
       initResponse: { agentCapabilities: { loadSession: true } },
-      connection: { loadSession, newSession, prompt, setSessionConfigOption: vi.fn() },
+      connection: mockConnection({ loadSession, newSession, prompt, setSessionConfigOption: vi.fn() }),
     });
 
     await client.prompt([{ type: "text", text: "turn 1" }], {
@@ -190,7 +220,7 @@ describe("AgySessionBindingStore & AgyAcpClient loadSession", () => {
       child: { exitCode: null },
       activeSessionId: "sess-u",
       initResponse: { agentCapabilities: { loadSession: true } },
-      connection: { prompt, setSessionConfigOption: vi.fn() },
+      connection: mockConnection({ prompt, setSessionConfigOption: vi.fn() }),
     });
 
     const result = await client.prompt([{ type: "text", text: "hi" }], { callbacks: {} });

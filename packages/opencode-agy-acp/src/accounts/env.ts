@@ -5,6 +5,31 @@ import { DEFAULT_STORAGE_SUBDIR } from "./types.ts";
 
 const SSH_LOOPBACK_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
 
+// 继承父环境时默认剔除外部 API Key / Vertex / ADC 变量，防止劫持 AGY OAuth 登录态与计费通道
+export const CONFLICTING_AGY_AUTH_ENV_KEYS = [
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_GENAI_USE_VERTEXAI",
+  "AGY_ADC_AUTH",
+] as const;
+
+const CONFLICTING_AGY_AUTH_ENV_SET = new Set<string>(CONFLICTING_AGY_AUTH_ENV_KEYS);
+
+function stripConflictingAuthEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): NodeJS.ProcessEnv {
+  const win = platform === "win32";
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    const lookupKey = win ? key.toUpperCase() : key;
+    if (CONFLICTING_AGY_AUTH_ENV_SET.has(lookupKey)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
 export interface ToolHomeEnvOptions {
   exists?: (candidatePath: string) => boolean;
   autoDetectExistingToolHomes?: boolean;
@@ -184,18 +209,19 @@ export function buildAgyAccountEnv(
   options: AgyAccountEnvOptions = {},
 ): NodeJS.ProcessEnv {
   const disableAutoUpdate = baseEnv.AGY_CLI_DISABLE_AUTO_UPDATE ?? "true";
+  const cleanBaseEnv = stripConflictingAuthEnv(baseEnv, platform);
   const customVars = buildCustomBackfillEnv(options.customEnv, baseEnv, platform);
 
   if (account.isDefault) {
     return {
-      ...baseEnv,
+      ...cleanBaseEnv,
       ...customVars,
       AGY_CLI_DISABLE_AUTO_UPDATE: disableAutoUpdate,
     };
   }
 
   return {
-    ...baseEnv,
+    ...cleanBaseEnv,
     ...buildToolHomeEnv(baseEnv, platform, options),
     ...customVars,
     HOME: account.home,

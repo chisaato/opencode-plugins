@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { methods } from "@agentclientprotocol/sdk/unstable";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgyAccountStore } from "../src/accounts/index.ts";
 import { AgyAcpClient } from "../src/acp/client.ts";
@@ -19,6 +20,41 @@ import {
   stripUnavailableCodeModeSection,
 } from "../src/aisdk/prompt.ts";
 import { normalizeAgyUsage } from "../src/usage.ts";
+
+function mockConnection(handlers: {
+  loadSession?: (params: never) => Promise<unknown>;
+  newSession?: (params: never) => Promise<unknown>;
+  prompt?: (params: never) => Promise<unknown>;
+  setSessionConfigOption?: (params: never) => Promise<unknown>;
+  cancel?: (params: never) => Promise<void>;
+}) {
+  return {
+    agent: {
+      request: vi.fn(async (method: string, params: unknown) => {
+        const arg = params as never;
+        if (method === methods.agent.session.load && handlers.loadSession) {
+          return handlers.loadSession(arg);
+        }
+        if (method === methods.agent.session.new && handlers.newSession) {
+          return handlers.newSession(arg);
+        }
+        if (method === methods.agent.session.prompt && handlers.prompt) {
+          return handlers.prompt(arg);
+        }
+        if (method === methods.agent.session.setConfigOption && handlers.setSessionConfigOption) {
+          return handlers.setSessionConfigOption(arg);
+        }
+        return undefined;
+      }),
+      notify: vi.fn(async (method: string, params: unknown) => {
+        if (method === methods.agent.session.cancel && handlers.cancel) {
+          return handlers.cancel(params as never);
+        }
+      }),
+    },
+    close: vi.fn(),
+  };
+}
 
 describe("detect helpers", () => {
   it("parses and compares semver triplets", () => {
@@ -73,12 +109,28 @@ describe("ACP protocol & client", () => {
     expect(RELAYED_SUBAGENT_TOOL_CALL_RE.test("call_123")).toBe(false);
   });
 
-  it("ignores default or unsupported thought levels", () => {
+  it("ignores default or unsupported thought levels and clamps ordered levels", () => {
     expect(normalizeThoughtLevel("default")).toBeUndefined();
     expect(normalizeThoughtLevel(undefined)).toBeUndefined();
     expect(normalizeThoughtLevel("high")).toBe("high");
     expect(
       normalizeThoughtLevel("xhigh", [
+        {
+          id: "thought_level",
+          name: "Thinking",
+          category: "thought_level",
+          type: "select",
+          currentValue: "medium",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ],
+        },
+      ]),
+    ).toBe("high");
+    expect(
+      normalizeThoughtLevel("custom_unsupported", [
         {
           id: "thought_level",
           name: "Thinking",
@@ -118,7 +170,7 @@ describe("ACP protocol & client", () => {
     Object.assign(client, {
       closed: false,
       child: { exitCode: null },
-      connection: { setSessionConfigOption },
+      connection: mockConnection({ setSessionConfigOption }),
       activeSessionId: "sess-1",
       currentModel: "gemini-4-hydrogen",
       currentThoughtLevel: "medium",
@@ -367,7 +419,7 @@ describe("ACP client & pool resilience", () => {
     const newSession = vi.fn(async () => ({ sessionId: "fresh-sess", configOptions: [] }));
     const loadSession = vi.fn(() => new Promise(() => {}));
     const init = { agentCapabilities: { loadSession: true } };
-    const connection = { loadSession, newSession };
+    const connection = mockConnection({ loadSession, newSession });
 
     Object.assign(client, {
       closed: false,
@@ -402,7 +454,7 @@ describe("ACP client & pool resilience", () => {
       child: { exitCode: null, kill: vi.fn() },
       initResponse: { agentCapabilities: {} },
       activeSessionId: "sess-1",
-      connection: { cancel, prompt: promptRpc },
+      connection: mockConnection({ cancel, prompt: promptRpc }),
     });
 
     const closeSpy = vi.spyOn(client, "close").mockImplementation(async () => {

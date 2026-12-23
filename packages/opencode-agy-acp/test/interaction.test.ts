@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CreateElicitationRequest } from "@agentclientprotocol/sdk";
+import type { CreateElicitationRequest } from "@agentclientprotocol/sdk/unstable";
 import { QuestionToolBridge } from "../src/acp/question-bridge.ts";
 import { AgySessionPool } from "../src/acp/pool.ts";
 import { AgyAcpClient } from "../src/acp/client.ts";

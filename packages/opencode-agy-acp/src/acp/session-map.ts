@@ -6,8 +6,66 @@ export interface SessionBindingStorage {
   readonly remove: (key: string) => Promise<void>;
 }
 
+export interface AgySessionBindingRecord {
+  agySessionId: string;
+  watermarkCount?: number;
+  boundaryFingerprint?: string;
+  systemPromptHash?: string;
+  systemPromptUpdates?: number;
+  compactionCount?: number;
+  pendingOwnTurn?: boolean;
+}
+
 const KEY_PREFIX = "agy-session";
 const MAX_TRACKED_SESSIONS = 2000;
+
+function readNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0) {
+    return value;
+  }
+  return undefined;
+}
+
+function readOptionalString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+// 兼容解析新版 JSON 记录与存量旧版裸 UUID 字符串
+function parseSessionBindingRecord(raw: unknown): AgySessionBindingRecord | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const agySessionId = readOptionalString(parsed.agySessionId);
+      if (!agySessionId) return undefined;
+
+      const watermarkCount = readNonNegativeInt(parsed.watermarkCount);
+      const boundaryFingerprint = readOptionalString(parsed.boundaryFingerprint);
+      const systemPromptHash = readOptionalString(parsed.systemPromptHash);
+      const systemPromptUpdates = readNonNegativeInt(parsed.systemPromptUpdates);
+      const compactionCount = readNonNegativeInt(parsed.compactionCount);
+      const pendingOwnTurn =
+        typeof parsed.pendingOwnTurn === "boolean" ? parsed.pendingOwnTurn : undefined;
+
+      return {
+        agySessionId,
+        ...(watermarkCount !== undefined ? { watermarkCount } : {}),
+        ...(boundaryFingerprint ? { boundaryFingerprint } : {}),
+        ...(systemPromptHash ? { systemPromptHash } : {}),
+        ...(systemPromptUpdates !== undefined ? { systemPromptUpdates } : {}),
+        ...(compactionCount !== undefined ? { compactionCount } : {}),
+        ...(pendingOwnTurn !== undefined ? { pendingOwnTurn } : {}),
+      };
+    } catch {
+      return { agySessionId: trimmed };
+    }
+  }
+
+  return { agySessionId: trimmed };
+}
 
 export class AgySessionBindingStore {
   private readonly storage: SessionBindingStorage;
@@ -36,15 +94,39 @@ export class AgySessionBindingStore {
     this.keysBySession.set(openCodeSessionId, keys);
   }
 
-  async get(accountId: string, openCodeSessionId: string, cwd: string): Promise<string | undefined> {
+  async getRecord(
+    accountId: string,
+    openCodeSessionId: string,
+    cwd: string,
+  ): Promise<AgySessionBindingRecord | undefined> {
     const key = this.buildKey(accountId, openCodeSessionId, cwd);
     this.trackKey(openCodeSessionId, key);
     try {
       const value = await this.storage.get(key);
-      return typeof value === "string" && value.trim() ? value.trim() : undefined;
+      return parseSessionBindingRecord(value);
     } catch (err) {
       log.debug("[opencode-agy-acp] failed to read session binding", err);
       return undefined;
+    }
+  }
+
+  async get(accountId: string, openCodeSessionId: string, cwd: string): Promise<string | undefined> {
+    const record = await this.getRecord(accountId, openCodeSessionId, cwd);
+    return record?.agySessionId;
+  }
+
+  async setRecord(
+    accountId: string,
+    openCodeSessionId: string,
+    cwd: string,
+    record: AgySessionBindingRecord,
+  ): Promise<void> {
+    const key = this.buildKey(accountId, openCodeSessionId, cwd);
+    this.trackKey(openCodeSessionId, key);
+    try {
+      await this.storage.set(key, JSON.stringify(record));
+    } catch (err) {
+      log.debug("[opencode-agy-acp] failed to write session binding", err);
     }
   }
 
@@ -54,13 +136,7 @@ export class AgySessionBindingStore {
     cwd: string,
     agySessionId: string,
   ): Promise<void> {
-    const key = this.buildKey(accountId, openCodeSessionId, cwd);
-    this.trackKey(openCodeSessionId, key);
-    try {
-      await this.storage.set(key, agySessionId);
-    } catch (err) {
-      log.debug("[opencode-agy-acp] failed to write session binding", err);
-    }
+    await this.setRecord(accountId, openCodeSessionId, cwd, { agySessionId });
   }
 
   async remove(accountId: string, openCodeSessionId: string, cwd: string): Promise<void> {

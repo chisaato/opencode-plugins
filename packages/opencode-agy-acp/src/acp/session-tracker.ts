@@ -1,6 +1,8 @@
 export interface TrackedSessionRecord {
   id: string;
   parentID?: string;
+  forkSessionID?: string;
+  forkBoundary?: unknown;
   directory?: string;
   isChild: boolean;
   depth: number;
@@ -10,11 +12,57 @@ export interface TrackedSessionRecord {
 export interface SessionInfoInput {
   id: string;
   parentID?: string;
+  fork?: {
+    sessionID?: string;
+    boundary?: unknown;
+  } | null;
+  forkSessionID?: string;
   directory?: string;
   metadata?: Record<string, unknown>;
 }
 
 const DEFAULT_MAX_SESSIONS = 1000;
+
+function readForkDetails(info: SessionInfoInput): {
+  forkSessionID?: string;
+  forkBoundary?: unknown;
+} {
+  if (info.fork && typeof info.fork === "object") {
+    const nestedId =
+      typeof info.fork.sessionID === "string" && info.fork.sessionID.trim()
+        ? info.fork.sessionID.trim()
+        : undefined;
+    if (nestedId) {
+      return {
+        forkSessionID: nestedId,
+        ...(info.fork.boundary !== undefined ? { forkBoundary: info.fork.boundary } : {}),
+      };
+    }
+  }
+  if (typeof info.forkSessionID === "string" && info.forkSessionID.trim()) {
+    return {
+      forkSessionID: info.forkSessionID.trim(),
+      ...(info.fork && typeof info.fork === "object" && info.fork.boundary !== undefined
+        ? { forkBoundary: info.fork.boundary }
+        : {}),
+    };
+  }
+  const metaForkObj = info.metadata?.fork;
+  if (metaForkObj && typeof metaForkObj === "object") {
+    const obj = metaForkObj as { sessionID?: unknown; boundary?: unknown };
+    if (typeof obj.sessionID === "string" && obj.sessionID.trim()) {
+      return {
+        forkSessionID: obj.sessionID.trim(),
+        ...(obj.boundary !== undefined ? { forkBoundary: obj.boundary } : {}),
+      };
+    }
+  }
+  const metaFork = info.metadata?.forkSessionID;
+  if (typeof metaFork === "string" && metaFork.trim()) {
+    return { forkSessionID: metaFork.trim() };
+  }
+  return {};
+}
 
 function readBridgeDepth(metadata: Record<string, unknown> | undefined): number | undefined {
   if (!metadata) return undefined;
@@ -44,6 +92,10 @@ export class SessionTracker {
   recordSessionInfo(info: SessionInfoInput): TrackedSessionRecord {
     const existing = this.sessions.get(info.id);
     const parentID = info.parentID ?? existing?.parentID;
+    const parsedFork = readForkDetails(info);
+    const forkSessionID = parsedFork.forkSessionID ?? existing?.forkSessionID;
+    const forkBoundary =
+      parsedFork.forkBoundary !== undefined ? parsedFork.forkBoundary : existing?.forkBoundary;
     const directory = info.directory?.trim() || existing?.directory;
     const metaDepth = readBridgeDepth(info.metadata);
     const parentDepth = parentID ? (this.sessions.get(parentID)?.depth ?? 0) : 0;
@@ -54,6 +106,8 @@ export class SessionTracker {
     const record: TrackedSessionRecord = {
       id: info.id,
       ...(parentID ? { parentID } : {}),
+      ...(forkSessionID ? { forkSessionID } : {}),
+      ...(forkBoundary !== undefined ? { forkBoundary } : {}),
       ...(directory ? { directory } : {}),
       isChild,
       depth,
@@ -63,12 +117,42 @@ export class SessionTracker {
     return record;
   }
 
+  recordForked(info: {
+    sessionID: string;
+    parentID: string;
+    boundary?: unknown;
+    directory?: string;
+  }): TrackedSessionRecord {
+    const existing = this.sessions.get(info.sessionID);
+    const forkParent = info.parentID.trim();
+    const trimmedDir = info.directory?.trim() || existing?.directory;
+    const forkBoundary = info.boundary !== undefined ? info.boundary : existing?.forkBoundary;
+    const record: TrackedSessionRecord = {
+      id: info.sessionID,
+      ...(existing?.parentID ? { parentID: existing.parentID } : {}),
+      ...(forkParent
+        ? { forkSessionID: forkParent }
+        : existing?.forkSessionID
+          ? { forkSessionID: existing.forkSessionID }
+          : {}),
+      ...(forkBoundary !== undefined ? { forkBoundary } : {}),
+      ...(trimmedDir ? { directory: trimmedDir } : {}),
+      isChild: existing?.isChild ?? false,
+      depth: existing?.depth ?? 0,
+      hydrated: existing?.hydrated ?? false,
+    };
+    this.setBounded(info.sessionID, record);
+    return record;
+  }
+
   recordMoved(sessionID: string, directory: string): TrackedSessionRecord {
     const existing = this.sessions.get(sessionID);
     const trimmed = directory.trim();
     const record: TrackedSessionRecord = {
       id: sessionID,
       ...(existing?.parentID ? { parentID: existing.parentID } : {}),
+      ...(existing?.forkSessionID ? { forkSessionID: existing.forkSessionID } : {}),
+      ...(existing?.forkBoundary !== undefined ? { forkBoundary: existing.forkBoundary } : {}),
       ...(trimmed ? { directory: trimmed } : existing?.directory ? { directory: existing.directory } : {}),
       isChild: existing?.isChild ?? false,
       depth: existing?.depth ?? 0,
@@ -92,6 +176,8 @@ export class SessionTracker {
       ...(parentSessionID ?? existing?.parentID
         ? { parentID: parentSessionID ?? existing?.parentID }
         : {}),
+      ...(existing?.forkSessionID ? { forkSessionID: existing.forkSessionID } : {}),
+      ...(existing?.forkBoundary !== undefined ? { forkBoundary: existing.forkBoundary } : {}),
       ...(trimmedDir ? { directory: trimmedDir } : {}),
       isChild: true,
       depth: resolvedDepth,
@@ -118,6 +204,22 @@ export class SessionTracker {
   getDepth(sessionID?: string): number {
     if (!sessionID) return 0;
     return this.sessions.get(sessionID)?.depth ?? 0;
+  }
+
+  getForkInfo(
+    sessionID?: string,
+  ): { parentSessionID: string; boundary?: unknown } | undefined {
+    if (!sessionID) return undefined;
+    const rec = this.sessions.get(sessionID);
+    if (!rec?.forkSessionID) return undefined;
+    return {
+      parentSessionID: rec.forkSessionID,
+      ...(rec.forkBoundary !== undefined ? { boundary: rec.forkBoundary } : {}),
+    };
+  }
+
+  getForkParentSessionId(sessionID?: string): string | undefined {
+    return this.getForkInfo(sessionID)?.parentSessionID;
   }
 
   private setBounded(sessionID: string, record: TrackedSessionRecord): void {

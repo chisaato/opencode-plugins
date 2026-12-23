@@ -2,7 +2,7 @@ import type {
   InitializeResponse,
   SessionConfigOption,
   SessionConfigSelectOption,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
   STANDALONE_EXECUTOR_ERROR_RE,
   TRAILING_EXECUTOR_ERROR_RE,
@@ -24,6 +24,8 @@ export interface AgyTurnUsage {
   thoughtTokens?: number;
   // 来自 ACP usage_update.used 的真实当前上下文窗口占用，用于避免多步工具调用累加导致的上下文百分比虚高
   contextUsedTokens?: number;
+  // 本轮内部执行的工具批次计数，用于在无 usage_update 的直连模式下反推单轮热前缀占用
+  toolBatches?: number;
 }
 
 export interface AgyToolCallEvent {
@@ -36,6 +38,7 @@ export interface AgyToolCallEvent {
   rawOutput?: unknown;
   content?: unknown;
   locations?: unknown;
+  meta?: unknown;
   isUpdate: boolean;
 }
 
@@ -101,17 +104,69 @@ export function extractAccountTier(meta: unknown): string | undefined {
   return typeof name === "string" && name.trim() ? name.trim() : undefined;
 }
 
+const THOUGHT_LEVEL_LADDER = ["low", "medium", "high", "xhigh"] as const;
+
+const THOUGHT_LEVEL_ALIASES: Record<string, string> = {
+  minimal: "low",
+  min: "low",
+  max: "xhigh",
+  maximum: "xhigh",
+  "extra-high": "xhigh",
+  extra_high: "xhigh",
+};
+
+// 将外部推理档位别名归一化，并在模型可选档位受限时按有序阶梯就近夹逼，避免因超界直接退化为默认档
 export function normalizeThoughtLevel(
   thoughtLevel: string | undefined,
   configOptions?: readonly SessionConfigOption[] | null,
 ): string | undefined {
-  if (!thoughtLevel || thoughtLevel === "default") return undefined;
+  const raw = thoughtLevel?.trim();
+  if (!raw) return undefined;
+  const lower = raw.toLowerCase();
+  if (lower === "default") return undefined;
+
+  const canonical = THOUGHT_LEVEL_ALIASES[lower] ?? lower;
   const thoughtOpt = findConfigOption(configOptions, "thought_level");
-  if (thoughtOpt) {
-    const validValues = flattenSelectOptions(thoughtOpt).map((o) => o.value);
-    if (validValues.length === 0 || !validValues.includes(thoughtLevel)) {
-      return undefined;
+  if (!thoughtOpt) {
+    return canonical;
+  }
+
+  const validValues = flattenSelectOptions(thoughtOpt).map((o) => o.value);
+  if (validValues.length === 0) {
+    return undefined;
+  }
+  if (validValues.includes(raw)) {
+    return raw;
+  }
+  if (validValues.includes(lower)) {
+    return lower;
+  }
+  if (validValues.includes(canonical)) {
+    return canonical;
+  }
+
+  const targetIdx = THOUGHT_LEVEL_LADDER.indexOf(
+    canonical as (typeof THOUGHT_LEVEL_LADDER)[number],
+  );
+  if (targetIdx === -1) {
+    return undefined;
+  }
+
+  let bestValue: string | undefined;
+  let bestIdx = -1;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const candidate of validValues) {
+    const candIdx = THOUGHT_LEVEL_LADDER.indexOf(
+      candidate as (typeof THOUGHT_LEVEL_LADDER)[number],
+    );
+    if (candIdx === -1) continue;
+    const dist = Math.abs(candIdx - targetIdx);
+    if (dist < bestDist || (dist === bestDist && candIdx > bestIdx)) {
+      bestDist = dist;
+      bestIdx = candIdx;
+      bestValue = candidate;
     }
   }
-  return thoughtLevel;
+
+  return bestValue;
 }

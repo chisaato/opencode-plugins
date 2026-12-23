@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { Credential, Plugin, Provider } from "@opencode/plugin";
 import {
   AgyCredentialSync,
@@ -14,7 +15,9 @@ import {
   type ResolvedAgyAccount,
 } from "./accounts/index.ts";
 import { buildBillionContextLaunchConfig } from "./acp/billion-context.ts";
+import { AgyCatalogCache } from "./acp/catalog-cache.ts";
 import { AgyAcpClient } from "./acp/client.ts";
+import { agyQuotaMemo } from "./acp/notices.ts";
 import {
   AgySessionPool,
   type AgyLaunchContext,
@@ -30,13 +33,19 @@ import {
   STEER_METADATA,
   type SteerDelivery,
 } from "./acp/steer.ts";
+import { ensureQueuedMessagesSendImmediately } from "./acp/queued-messages.ts";
 import {
   prepareShadowGeminiDir,
   removeShadowGeminiDir,
+  sweepStaleShadowGeminiDirs,
 } from "./acp/shadow-gemini.ts";
+import { packAgyPromptFrame } from "./aisdk/frame-budget.ts";
 import { rewriteForeignHostedTools } from "./aisdk/history-compat.ts";
 import { AgyLanguageModel } from "./aisdk/language-model.ts";
-import { stripUnavailableCodeModeSection } from "./aisdk/prompt.ts";
+import {
+  filterNoisyInstructionMessages,
+  filterOpenCodeSystemParts,
+} from "./aisdk/oc-system-prompt.ts";
 import { registerAccountCommand } from "./command.ts";
 import {
   ACCOUNT_HEADER,
@@ -154,6 +163,16 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       customEnv: sanitizeCustomEnvOption(opts.env),
     });
     const bindingStore = new AgySessionBindingStore(ctx.storage);
+    const catalogCache = new AgyCatalogCache({
+      resolveStateDir: () => accountStore.stateDir,
+    });
+    const shadowRoot = path.join(accountStore.stateDir, "shadow-homes");
+    const attachmentsOffloadDir = path.join(accountStore.stateDir, "attachments-offload");
+    try {
+      sweepStaleShadowGeminiDirs(shadowRoot);
+    } catch {
+      // ignore initial shadow home GC errors
+    }
     const stepsStore = new AgyStepsStore({
       resolveStateDir: () => accountStore.stateDir,
     });
@@ -241,11 +260,19 @@ export const AgyAcpPlugin: Plugin.Plugin = {
     }
 
     let launchSeq = 0;
+    const ensuredQueuedHomes = new Set<string>();
     const prepareLaunch = (
       account?: ResolvedAgyAccount,
       launchCtx?: AgyLaunchContext,
     ): AgyLaunchOverrides => {
       const target = account ?? accountStore.getActiveAccount();
+      // 在构建影子软链树之前预先确保源账号 antigravity-cli/settings.json 已就绪，使新建隔离账号也能软链并启用实时 steer
+      if (!ensuredQueuedHomes.has(target.home)) {
+        ensuredQueuedHomes.add(target.home);
+        ensureQueuedMessagesSendImmediately(target.home, {
+          createIfMissing: !target.isDefault,
+        });
+      }
       const extraArgs: string[] = [];
       const extraEnv: Record<string, string> = {};
       const launchId = ++launchSeq;
@@ -265,6 +292,7 @@ export const AgyAcpPlugin: Plugin.Plugin = {
           const scopeKey = `bridge:${launchCtx.sessionKey ?? "ephemeral"}:${launchCtx.cwd}:${depth}:${process.pid}:${launchId}`;
           shadowGemini = prepareShadowGeminiDir(target.home, {
             enabled: disableAgyHindsight,
+            shadowRoot,
             mcpServers: { [subagentBridge.serverName]: mcpServer },
             scopeKey,
           });
@@ -275,6 +303,7 @@ export const AgyAcpPlugin: Plugin.Plugin = {
         const scopeKey = `plain:${launchCtx?.sessionKey ?? "probe"}:${launchCtx?.cwd ?? directory}:${process.pid}:${launchId}`;
         shadowGemini = prepareShadowGeminiDir(target.home, {
           enabled: disableAgyHindsight,
+          shadowRoot,
           scopeKey,
         });
       }
@@ -318,10 +347,19 @@ export const AgyAcpPlugin: Plugin.Plugin = {
         // ignore probe cleanup errors
       }
     };
+    const initialCachedModels = catalogCache.load(accountStore.getActiveAccount().id);
+    if (initialCachedModels) {
+      setDiscoveredAgyModels(initialCachedModels);
+    }
+
     const refreshCatalog = (account: ResolvedAgyAccount): Promise<void> => {
       const gen = ++catalogRefreshGen;
       const run = async () => {
         if (abortController.signal.aborted || gen !== catalogRefreshGen) return;
+        const cachedForAccount = catalogCache.load(account.id);
+        if (cachedForAccount && setDiscoveredAgyModels(cachedForAccount)) {
+          await ctx.provider.reload().catch(() => {});
+        }
         const check = await detectAgyCli();
         if (abortController.signal.aborted || gen !== catalogRefreshGen) return;
         if (!check.installed || !check.versionOk) {
@@ -346,6 +384,9 @@ export const AgyAcpPlugin: Plugin.Plugin = {
             } catch {
               // ignore tier cache errors
             }
+          }
+          if (catalog.models.length > 0) {
+            catalogCache.save(account.id, catalog.models);
           }
           if (setDiscoveredAgyModels(catalog.models)) {
             await ctx.provider.reload();
@@ -381,6 +422,8 @@ export const AgyAcpPlugin: Plugin.Plugin = {
               pool,
               accountStore,
               defaultDirectory: directory,
+              bindingStore,
+              sessionTracker,
               stepsStore,
               questionBridge,
               onActiveTurnCompleted: ({ account, tier, isolated }) => {
@@ -416,6 +459,8 @@ export const AgyAcpPlugin: Plugin.Plugin = {
             sessionTracker.recordSessionInfo({
               id: info.id,
               parentID: info.parentID,
+              fork: (info as { fork?: { sessionID?: string; boundary?: unknown } | null }).fork,
+              forkSessionID: (info as { forkSessionID?: string }).forkSessionID,
               directory: info.location?.directory,
               metadata: info.metadata as Record<string, unknown> | undefined,
             });
@@ -459,8 +504,12 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       dispatchSteer(id, steerDeliveries,
         () => { event.metadata = { ...event.metadata, [STEER_METADATA]: id }; },
         () => {
+          const steerBlocks = packAgyPromptFrame({
+            userBlocks: [{ type: "text", text }],
+            offloadDir: attachmentsOffloadDir,
+          });
           const result = pool.steerInSession(event.sessionID, resolvedDir, account,
-            (client) => client.steerPrompt([{ type: "text", text }]));
+            (client) => client.steerPrompt(steerBlocks));
           return result.handled ? result.result : undefined;
         },
         (error) => log.warn("[opencode-agy-acp] steer failed; input remains queued", error),
@@ -469,20 +518,27 @@ export const AgyAcpPlugin: Plugin.Plugin = {
     await ctx.session.hook("context", (event) => {
       if (event.model.providerID !== PROVIDER_ID) return;
       event.messages = maskDeliveredSteers(event.messages, steerDeliveries);
-      if (!("execute" in event.tools)) {
-        event.system = event.system
-          .map((part) => ({
-            ...part,
-            text: stripUnavailableCodeModeSection(part.text),
-          }))
-          .filter((part) => part.text.trim().length > 0);
-      }
+      const hasExecuteTool = "execute" in event.tools;
+      event.messages = filterNoisyInstructionMessages(event.messages, hasExecuteTool);
+      const resolvedDir = sessionTracker.getDirectory(event.sessionID) ?? directory;
+      const activeAccount = accountStore.getActiveAccount();
+      event.system = filterOpenCodeSystemParts(event.system, {
+        kind: "primary",
+        cwd: resolvedDir,
+        accountHome: activeAccount.home,
+        hasExecuteTool,
+      });
     });
 
-    // 切换非 AGY 模型或运行辅助模型（title/compaction/generate）时，转写 AGY 托管工具记录避免协议下发报错
+    // 切换非 AGY 模型时转写托管工具记录；AGY 辅助请求（title/compaction/generate）仅做 RFC2119 风控安全改写并完整保留任务指令
     for (const hookName of ["context", "compaction", "title", "generate"] as const) {
       await ctx.session.hook(hookName, (event) => {
-        if (event.model.providerID === PROVIDER_ID) return;
+        if (event.model.providerID === PROVIDER_ID) {
+          if (hookName !== "context") {
+            event.system = filterOpenCodeSystemParts(event.system, { kind: hookName });
+          }
+          return;
+        }
         event.messages = rewriteForeignHostedTools(
           event.messages as unknown as Array<Record<string, unknown>>,
         ) as unknown as typeof event.messages;
@@ -642,6 +698,7 @@ export const AgyAcpPlugin: Plugin.Plugin = {
                 codeOrUrl,
               );
               accountStore.setActiveAccount(resolved.id);
+              agyQuotaMemo.clearAccount(resolved.id);
               void refreshCatalog(accountStore.getActiveAccount());
               return {
                 type: "oauth" as const,
@@ -689,6 +746,8 @@ export const AgyAcpPlugin: Plugin.Plugin = {
       data?: {
         sessionID?: string;
         parentID?: string;
+        forkSessionID?: string;
+        boundary?: unknown;
         location?: { directory?: string };
         metadata?: Record<string, unknown>;
         integrationID?: string;
@@ -701,8 +760,18 @@ export const AgyAcpPlugin: Plugin.Plugin = {
         sessionTracker.recordSessionInfo({
           id: e.data.sessionID,
           parentID: e.data.parentID,
+          forkSessionID: e.data.forkSessionID,
           directory: e.data.location?.directory,
           metadata: e.data.metadata,
+        });
+        return;
+      }
+      if (e.type === "session.forked" && e.data?.sessionID && e.data.parentID) {
+        sessionTracker.recordForked({
+          sessionID: e.data.sessionID,
+          parentID: e.data.parentID,
+          boundary: e.data.boundary,
+          directory: e.data.location?.directory,
         });
         return;
       }

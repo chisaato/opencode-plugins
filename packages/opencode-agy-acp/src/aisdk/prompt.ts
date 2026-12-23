@@ -1,8 +1,33 @@
-import type { ContentBlock } from "@agentclientprotocol/sdk";
+import { readFileSync } from "node:fs";
+import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
+import { PROVIDER_ID } from "../constants.ts";
+import { fenceSlashLeadingText, offloadAttachmentToDisk } from "./frame-budget.ts";
+import {
+  sanitizeOpenCodePlainSystemText,
+  stripUnavailableCodeModeSection,
+  type FilterOpenCodeSystemOptions,
+} from "./oc-system-prompt.ts";
+import { AGY_TOOL_CALL_ID_PREFIX } from "./stream.ts";
 import type { V3FilePart, V3Prompt, V3PromptMessage } from "./types.ts";
 
-const MAX_PRIOR_HISTORY_CHARS = 48_000;
+export { stripUnavailableCodeModeSection };
+
+const MAX_PRIOR_HISTORY_CHARS = 160_000;
 const MAX_TOOL_SNIPPET_CHARS = 500;
+const BASE64_CLEAN_RE = /^[A-Za-z0-9+/=\s]+$/;
+const AGY_QUESTION_TOOL_CALL_ID_PREFIX = "agy-question-";
+
+export interface ExtractAgyPromptOptions extends FilterOpenCodeSystemOptions {
+  supportsAudio?: boolean;
+  offloadDir?: string;
+  offloadUnsupportedAttachments?: boolean;
+}
+
+export interface FormatConversationSliceOptions {
+  skipAgyNativeAssistant?: boolean;
+  maxChars?: number;
+  isAssistantFromAgy?: (msg: V3PromptMessage) => boolean;
+}
 
 function stringifyCompact(value: unknown): string {
   if (typeof value === "string") {
@@ -19,32 +44,105 @@ function stringifyCompact(value: unknown): string {
   }
 }
 
-function toBase64Data(part: V3FilePart): string | undefined {
-  if (!part.mediaType.startsWith("image/")) return undefined;
+interface DecodedFilePayload {
+  bytes: Uint8Array;
+  base64: string;
+}
+
+// 统一解码 V3FilePart 中的 Uint8Array / data URL / base64 字符串 / file:// URL
+function decodeFilePartPayload(part: V3FilePart): DecodedFilePayload | undefined {
   if (part.data instanceof Uint8Array) {
-    return Buffer.from(part.data).toString("base64");
+    return {
+      bytes: part.data,
+      base64: Buffer.from(part.data).toString("base64"),
+    };
   }
+
+  if (part.data instanceof URL) {
+    if (part.data.protocol === "file:") {
+      try {
+        const buf = readFileSync(part.data);
+        return { bytes: new Uint8Array(buf), base64: buf.toString("base64") };
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
   if (typeof part.data === "string") {
-    const dataUrlMatch = /^data:[^;]+;base64,(.+)$/.exec(part.data);
-    if (dataUrlMatch) return dataUrlMatch[1];
-    return part.data.startsWith("http://") || part.data.startsWith("https://")
-      ? undefined
-      : part.data;
+    if (part.data.startsWith("http://") || part.data.startsWith("https://")) {
+      return undefined;
+    }
+    const dataUrlMatch = /^data:[^;,]*?(?:;charset=[^;,]+)?(;base64)?,([\s\S]*)$/i.exec(part.data);
+    if (dataUrlMatch) {
+      const isBase64 = Boolean(dataUrlMatch[1]);
+      const rawBody = dataUrlMatch[2] ?? "";
+      if (isBase64) {
+        const normalizedB64 = rawBody.replace(/\s+/g, "");
+        return {
+          bytes: new Uint8Array(Buffer.from(normalizedB64, "base64")),
+          base64: normalizedB64,
+        };
+      }
+      let decodedText = rawBody;
+      try {
+        decodedText = decodeURIComponent(rawBody);
+      } catch {
+        // 非 URL 编码的原始文本保持原样
+      }
+      const buf = Buffer.from(decodedText, "utf8");
+      return { bytes: new Uint8Array(buf), base64: buf.toString("base64") };
+    }
+
+    const trimmed = part.data.trim();
+    if (trimmed.length > 0 && BASE64_CLEAN_RE.test(trimmed) && trimmed.replace(/\s+/g, "").length % 4 === 0) {
+      const cleanB64 = trimmed.replace(/\s+/g, "");
+      return {
+        bytes: new Uint8Array(Buffer.from(cleanB64, "base64")),
+        base64: cleanB64,
+      };
+    }
+
+    const utf8Buf = Buffer.from(part.data, "utf8");
+    return { bytes: new Uint8Array(utf8Buf), base64: utf8Buf.toString("base64") };
   }
+
   return undefined;
 }
 
-function userMessageToBlocks(msg: Extract<V3PromptMessage, { role: "user" }>): ContentBlock[] {
+function userMessageToBlocks(
+  msg: Extract<V3PromptMessage, { role: "user" }>,
+  options?: ExtractAgyPromptOptions,
+): ContentBlock[] {
   const blocks: ContentBlock[] = [];
   for (const part of msg.content) {
     if (part.type === "text" && part.text.length > 0) {
       blocks.push({ type: "text", text: part.text });
     } else if (part.type === "file") {
-      const data = toBase64Data(part);
-      if (data) {
-        blocks.push({ type: "image", mimeType: part.mediaType, data });
+      const payload = decodeFilePartPayload(part);
+      const canOffload =
+        options?.offloadUnsupportedAttachments === true || Boolean(options?.offloadDir);
+      if (part.mediaType.startsWith("image/") && payload) {
+        blocks.push({ type: "image", mimeType: part.mediaType, data: payload.base64 });
+      } else if (part.mediaType.startsWith("audio/") && options?.supportsAudio && payload) {
+        blocks.push({ type: "audio", data: payload.base64, mimeType: part.mediaType });
+      } else if (payload && canOffload) {
+        // 运行时开启卸载目录后，将非图片附件安全落盘并引导 AGY 用 read_file 读取
+        const savedPath = offloadAttachmentToDisk({
+          data: payload.bytes,
+          mediaType: part.mediaType,
+          filename: part.filename,
+          offloadDir: options?.offloadDir,
+        });
+        blocks.push({
+          type: "text",
+          text: `[Attached file (${part.mediaType}): ${savedPath} — use read_file to inspect]`,
+        });
       } else {
-        throw new Error(`AGY ACP does not support this attachment: ${part.filename ?? part.mediaType}`);
+        throw new Error(
+          `AGY ACP does not support this attachment: ${part.filename ?? part.mediaType}`,
+        );
       }
     }
   }
@@ -54,11 +152,17 @@ function userMessageToBlocks(msg: Extract<V3PromptMessage, { role: "user" }>): C
 function formatMessageText(msg: V3PromptMessage): string {
   if (msg.role === "system") return msg.content.trim();
   if (msg.role === "user") {
-    return msg.content
-      .filter((p) => p.type === "text" && p.text.trim())
-      .map((p) => (p.type === "text" ? p.text : ""))
-      .join("\n")
-      .trim();
+    const userSegments: string[] = [];
+    for (const part of msg.content) {
+      if (part.type === "text" && part.text.trim()) {
+        userSegments.push(fenceSlashLeadingText(part.text));
+      } else if (part.type === "file") {
+        userSegments.push(
+          `[Prior attachment (${part.mediaType}): ${part.filename ?? part.mediaType}]`,
+        );
+      }
+    }
+    return userSegments.join("\n").trim();
   }
   if (msg.role === "assistant") {
     const segments: string[] = [];
@@ -86,12 +190,137 @@ function formatMessageText(msg: V3PromptMessage): string {
   return toolSegments.join("\n").trim();
 }
 
-function formatPriorHistory(prompt: V3Prompt, endExclusive: number): string | undefined {
-  if (endExclusive <= 0) return undefined;
+export type AssistantMessageOrigin = "agy" | "foreign" | "unknown";
+
+function isAgyNativeToolCallId(toolCallId: unknown): boolean {
+  return (
+    typeof toolCallId === "string" &&
+    (toolCallId.startsWith(AGY_TOOL_CALL_ID_PREFIX) ||
+      toolCallId.startsWith(AGY_QUESTION_TOOL_CALL_ID_PREFIX))
+  );
+}
+
+// 统一识别 assistant 消息来源（AGY 原生 / 明确外部模型 / 无元数据纯文本 unknown），消除历史切片与会话增量同步口径漂移
+export function classifyAssistantMessageOrigin(
+  msg: V3PromptMessage,
+  customPredicate?: (msg: V3PromptMessage) => boolean,
+): AssistantMessageOrigin {
+  if (msg.role !== "assistant") return "unknown";
+  if (customPredicate) {
+    return customPredicate(msg) ? "agy" : "foreign";
+  }
+
+  const record = msg as unknown as {
+    providerID?: unknown;
+    metadata?: Record<string, unknown>;
+    providerOptions?: Record<string, unknown>;
+  };
+  const directProvider =
+    typeof record.providerID === "string" && record.providerID.trim()
+      ? record.providerID.trim()
+      : undefined;
+  const metaProvider =
+    typeof record.metadata?.providerID === "string" && record.metadata.providerID.trim()
+      ? record.metadata.providerID.trim()
+      : undefined;
+  const explicitProvider = directProvider ?? metaProvider;
+
+  if (explicitProvider === PROVIDER_ID) {
+    return "agy";
+  }
+  if (explicitProvider && explicitProvider !== PROVIDER_ID) {
+    return "foreign";
+  }
+  if (
+    record.providerOptions &&
+    typeof record.providerOptions === "object" &&
+    PROVIDER_ID in record.providerOptions
+  ) {
+    return "agy";
+  }
+
+  const toolParts = msg.content.filter(
+    (part) => part.type === "tool-call" || part.type === "tool-result",
+  );
+  if (toolParts.length === 0) return "unknown";
+
+  return toolParts.every((part) => isAgyNativeToolCallId(part.toolCallId)) ? "agy" : "foreign";
+}
+
+// 识别标记为 AGY 产出或所有工具调用均属 AGY 的本会话原生 assistant 消息
+export function isAgyNativeAssistantMessage(
+  msg: V3PromptMessage,
+  customPredicate?: (msg: V3PromptMessage) => boolean,
+): boolean {
+  return classifyAssistantMessageOrigin(msg, customPredicate) === "agy";
+}
+
+export function isAgyOnlyToolMessage(msg: Extract<V3PromptMessage, { role: "tool" }>): boolean {
+  const results = msg.content.filter((part) => part.type === "tool-result");
+  if (results.length === 0) return false;
+  return results.every(
+    (part) => part.type === "tool-result" && isAgyNativeToolCallId(part.toolCallId),
+  );
+}
+
+// 格式化区间 [startIndex, endIndex) 的对话历史；开启 skipAgyNativeAssistant 时跳过纯 AGY 本会话轮次
+export function formatConversationSlice(
+  messages: V3Prompt,
+  startIndex: number,
+  endIndex: number,
+  options?: FormatConversationSliceOptions,
+): string | undefined {
+  const start = Math.max(0, Math.trunc(startIndex));
+  const end = Math.min(messages.length, Math.trunc(endIndex));
+  if (start >= end) return undefined;
+
+  const nonSystem: V3PromptMessage[] = [];
+  for (let i = start; i < end; i += 1) {
+    const msg = messages[i]!;
+    if (msg.role !== "system") nonSystem.push(msg);
+  }
+  if (nonSystem.length === 0) return undefined;
+
+  const selectedMessages: V3PromptMessage[] = [];
+  if (!options?.skipAgyNativeAssistant) {
+    selectedMessages.push(...nonSystem);
+  } else {
+    // 按对话轮次（连续 user 消息 + 后续 assistant/tool 响应）分组，整轮均为 AGY 原生响应时整体跳过
+    let idx = 0;
+    while (idx < nonSystem.length) {
+      const turnUsers: V3PromptMessage[] = [];
+      while (idx < nonSystem.length && nonSystem[idx]!.role === "user") {
+        turnUsers.push(nonSystem[idx]!);
+        idx += 1;
+      }
+      const turnResponses: V3PromptMessage[] = [];
+      while (idx < nonSystem.length && nonSystem[idx]!.role !== "user") {
+        turnResponses.push(nonSystem[idx]!);
+        idx += 1;
+      }
+
+      if (turnResponses.length === 0) {
+        selectedMessages.push(...turnUsers);
+        continue;
+      }
+
+      const assistants = turnResponses.filter((m) => m.role === "assistant");
+      const tools = turnResponses.filter(
+        (m): m is Extract<V3PromptMessage, { role: "tool" }> => m.role === "tool",
+      );
+      const isPureAgyTurn =
+        assistants.length > 0 &&
+        assistants.every((m) => isAgyNativeAssistantMessage(m, options.isAssistantFromAgy)) &&
+        tools.every(isAgyOnlyToolMessage);
+
+      if (!isPureAgyTurn) {
+        selectedMessages.push(...turnUsers, ...turnResponses);
+      }
+    }
+  }
+
   const turns: string[] = [];
-  for (let i = 0; i < endExclusive; i++) {
-    const msg = prompt[i]!;
-    if (msg.role === "system") continue;
+  for (const msg of selectedMessages) {
     const text = formatMessageText(msg);
     if (!text) continue;
     const roleLabel =
@@ -100,10 +329,19 @@ function formatPriorHistory(prompt: V3Prompt, endExclusive: number): string | un
   }
   if (turns.length === 0) return undefined;
 
+  const maxChars = options?.maxChars ?? MAX_PRIOR_HISTORY_CHARS;
   let joined = turns.join("\n\n");
-  if (joined.length > MAX_PRIOR_HISTORY_CHARS) {
-    joined = `...(earlier history truncated)...\n\n${joined.slice(-MAX_PRIOR_HISTORY_CHARS)}`;
+  if (joined.length > maxChars) {
+    joined = `...(earlier history truncated)...\n\n${joined.slice(-maxChars)}`;
   }
+  return joined;
+}
+
+function formatPriorHistory(prompt: V3Prompt, endExclusive: number): string | undefined {
+  const joined = formatConversationSlice(prompt, 0, endExclusive, {
+    maxChars: MAX_PRIOR_HISTORY_CHARS,
+  });
+  if (!joined) return undefined;
 
   return [
     "<prior_conversation_history>",
@@ -113,76 +351,10 @@ function formatPriorHistory(prompt: V3Prompt, endExclusive: number): string | un
   ].join("\n");
 }
 
-const CODE_MODE_HEADING_RE = /^(#{1,3})\s+Code Mode(?:\s|$)/;
-const MARKDOWN_HEADING_RE = /^(#{1,6})\s+\S/;
-const EXECUTE_MENTION_RE = /\bexecute\b/;
-
-/**
- * Remove `# Code Mode` / `## Code Mode` / `### Code Mode` sections that advertise
- * an unavailable `execute` tool, leaving ordinary prose mentions intact.
- */
-export function stripUnavailableCodeModeSection(text: string): string {
-  if (!text) return text;
-  const lines = text.split(/\r?\n/);
-  const kept: string[] = [];
-  let changed = false;
-
-  for (let i = 0; i < lines.length; ) {
-    const headingMatch = CODE_MODE_HEADING_RE.exec(lines[i]!);
-    if (!headingMatch) {
-      kept.push(lines[i]!);
-      i += 1;
-      continue;
-    }
-
-    const level = headingMatch[1]!.length;
-    let end = i + 1;
-    let fence: string | null = null;
-    while (end < lines.length) {
-      const line = lines[end]!;
-      const fenceMatch = /^(\s*)(`{3,}|~{3,})/.exec(line);
-      if (fenceMatch) {
-        const marker = fenceMatch[2]![0]!;
-        if (!fence) {
-          fence = marker;
-        } else if (fence === marker) {
-          fence = null;
-        }
-      } else if (!fence) {
-        const nextHeading = MARKDOWN_HEADING_RE.exec(line);
-        if (nextHeading && nextHeading[1]!.length <= level) break;
-      }
-      end += 1;
-    }
-
-    const body = lines.slice(i + 1, end).join("\n");
-    if (EXECUTE_MENTION_RE.test(body)) {
-      changed = true;
-      // Collapse trailing blank lines before the removed section
-      while (kept.length > 0 && kept[kept.length - 1]!.trim() === "") {
-        kept.pop();
-      }
-      // Skip leading blank lines after the removed section when something precedes it
-      while (end < lines.length && lines[end]!.trim() === "" && kept.length > 0) {
-        end += 1;
-      }
-      if (kept.length > 0 && end < lines.length) {
-        kept.push("");
-      }
-      i = end;
-      continue;
-    }
-
-    for (let j = i; j < end; j += 1) {
-      kept.push(lines[j]!);
-    }
-    i = end;
-  }
-
-  return changed ? kept.join("\n").trim() : text;
-}
-
-export function extractAgyPromptFromV3(prompt: V3Prompt | undefined): {
+export function extractAgyPromptFromV3(
+  prompt: V3Prompt | undefined,
+  options?: ExtractAgyPromptOptions,
+): {
   systemPrompt?: string;
   userBlocks: ContentBlock[];
   priorHistoryText?: string;
@@ -194,10 +366,10 @@ export function extractAgyPromptFromV3(prompt: V3Prompt | undefined): {
   const systemParts: string[] = [];
   let lastAssistantIndex = -1;
 
-  for (let i = 0; i < prompt.length; i++) {
+  for (let i = 0; i < prompt.length; i += 1) {
     const msg = prompt[i]!;
     if (msg.role === "system") {
-      const text = stripUnavailableCodeModeSection(msg.content).trim();
+      const text = sanitizeOpenCodePlainSystemText(msg.content, options);
       if (text) systemParts.push(text);
     } else if (msg.role === "assistant") {
       lastAssistantIndex = i;
@@ -206,10 +378,10 @@ export function extractAgyPromptFromV3(prompt: V3Prompt | undefined): {
 
   // 合并最后一条 assistant 之后的所有 user 消息，保留 Hindsight 等插件追加的上下文注入块
   const userBlocks: ContentBlock[] = [];
-  for (let i = lastAssistantIndex + 1; i < prompt.length; i++) {
+  for (let i = lastAssistantIndex + 1; i < prompt.length; i += 1) {
     const msg = prompt[i]!;
     if (msg.role === "user") {
-      userBlocks.push(...userMessageToBlocks(msg));
+      userBlocks.push(...userMessageToBlocks(msg, options));
     }
   }
 

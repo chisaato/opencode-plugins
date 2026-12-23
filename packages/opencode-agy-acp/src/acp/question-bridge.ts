@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { CreateElicitationRequest, CreateElicitationResponse, ElicitationContentValue } from "@agentclientprotocol/sdk";
+import type { CreateElicitationRequest, CreateElicitationResponse, ElicitationContentValue } from "@agentclientprotocol/sdk/unstable";
 import type { V3StreamPart } from "../aisdk/types.ts";
 
 interface Option { label: string; description?: string; value: string }

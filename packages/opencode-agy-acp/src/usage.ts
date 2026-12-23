@@ -56,20 +56,41 @@ export function normalizeAgyUsage(usage: AgyTurnUsage | undefined): NormalizedAg
   let scaledCachedWrite = cachedWrite;
   let scaledNonCached = rawNonCached;
 
-  if (
+  const hasValidContextUsed =
     typeof usage.contextUsedTokens === "number" &&
     Number.isFinite(usage.contextUsedTokens) &&
-    usage.contextUsedTokens > 0 &&
-    rawPromptTokens > usage.contextUsedTokens
-  ) {
-    promptTokens = Math.round(usage.contextUsedTokens);
-    const scale = rawPromptTokens > 0 ? promptTokens / rawPromptTokens : 1;
-    scaledCachedRead = Math.min(promptTokens, Math.round(cachedRead * scale));
-    scaledCachedWrite = Math.min(
-      Math.max(0, promptTokens - scaledCachedRead),
-      Math.round(cachedWrite * scale),
-    );
-    scaledNonCached = Math.max(0, promptTokens - scaledCachedRead - scaledCachedWrite);
+    usage.contextUsedTokens > 0;
+
+  if (hasValidContextUsed) {
+    if (rawPromptTokens > usage.contextUsedTokens!) {
+      promptTokens = Math.round(usage.contextUsedTokens!);
+      const scale = rawPromptTokens > 0 ? promptTokens / rawPromptTokens : 1;
+      scaledCachedRead = Math.min(promptTokens, Math.round(cachedRead * scale));
+      scaledCachedWrite = Math.min(
+        Math.max(0, promptTokens - scaledCachedRead),
+        Math.round(cachedWrite * scale),
+      );
+      scaledNonCached = Math.max(0, promptTokens - scaledCachedRead - scaledCachedWrite);
+    }
+  } else if (usage.contextUsedTokens == null && cacheTotal > 0) {
+    const toolBatches =
+      typeof usage.toolBatches === "number" && Number.isFinite(usage.toolBatches)
+        ? Math.floor(usage.toolBatches)
+        : 0;
+    if (toolBatches > 0) {
+      // 原生 agy acp 直连不发 usage_update 时，按 (toolBatches + 1) 次模型调用折算单轮热缓存前缀，避免多步累加导致上下文虚高
+      const derivedPrompt = rawNonCached + Math.ceil(cacheTotal / (toolBatches + 1));
+      if (rawPromptTokens > derivedPrompt) {
+        promptTokens = derivedPrompt;
+        const targetCacheBudget = Math.max(0, promptTokens - rawNonCached);
+        scaledCachedRead = Math.min(
+          targetCacheBudget,
+          Math.round((cachedRead / cacheTotal) * targetCacheBudget),
+        );
+        scaledCachedWrite = Math.max(0, targetCacheBudget - scaledCachedRead);
+        scaledNonCached = Math.max(0, promptTokens - scaledCachedRead - scaledCachedWrite);
+      }
+    }
   }
 
   return {

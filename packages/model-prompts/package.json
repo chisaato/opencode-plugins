@@ -9,13 +9,7 @@
   "files": ["src", "index.ts", "README.md", "LICENSE"],
   "keywords": ["opencode", "plugin", "model-prompts"],
   "scripts": { "typecheck": "tsc --noEmit", "test": "vitest run", "build": "tsc --noEmit" },
-  "dependencies": { "@opencode/plugin": "^2.0.31" },
-  "devDependencies": {
-    "@types/bun": "latest",
-    "@types/node": "^25.6.0",
-    "typescript": "^6.0.3",
-    "vitest": "^4.1.5"
-  },
+  "dependencies": { "@opencode/plugin": "^2.6.7" },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/chisaato/opencode-plugins.git",

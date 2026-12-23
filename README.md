@@ -15,6 +15,7 @@ Bun workspace monorepo，包含独立安装、配置和发布的 OpenCode 插件
 - [@misakacloud/openchamber-mux](packages/openchamber-mux/README.md)：配套 OpenChamber 扩展（工作区面板、Work Status 侧栏、主机本地服务与内嵌 OpenCode 插件）。安装见 [安装](packages/openchamber-mux/README.md#安装)。
 - [@misakacloud/opencode-mux-core](packages/mux-core/README.md)：供 OpenCode 插件与 OpenChamber 扩展共用的 `tmux` / `psmux` 任务管理核心库。
 - [@misakacloud/opencode-agy-acp](packages/opencode-agy-acp/README.md)：通过本机 `agy acp` 将 Antigravity 作为 Provider 接入 OpenCode，支持基于独立 `HOME` + `SSH_CONNECTION` 的多账号隔离（暂不发布到 npm，请从源码运行，见 [README](packages/opencode-agy-acp/README.md#从源码安装与配置)）。
+- [@misakacloud/opencode-websearch-codex](packages/websearch-codex/README.md)：把 Codex 的网页搜索注册成 OpenCode 的 `websearch` provider；可用已连接的 OpenAI 账号直连 Responses 的 hosted `web_search`（走 Codex 套餐额度），或在本机 Codex CLI 上走一次性中继。安装见 [安装](packages/websearch-codex/README.md#安装)。
 - [@misakacloud/openchamber-agy-acp](packages/openchamber-agy-acp/README.md)：配套 `opencode-agy-acp` 的 OpenChamber 伴生扩展，提供状态栏快速切号、侧栏状态卡片与完整账号管理面板（暂不发布到 npm，见 [README](packages/openchamber-agy-acp/README.md#本地构建与使用)）。
 
 ## 开发

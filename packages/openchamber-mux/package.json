@@ -42,11 +42,7 @@
   },
   "devDependencies": {
     "@misakacloud/opencode-mux-core": "^0.1.0",
-    "@openchamber/sdk": "^2.7.3",
-    "@types/bun": "latest",
-    "@types/node": "^25.6.0",
-    "typescript": "^6.0.3",
-    "vitest": "^4.1.5"
+    "@openchamber/sdk": "^2.11.2"
   },
   "openchamber": {
     "apiVersion": 1,

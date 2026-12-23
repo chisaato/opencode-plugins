@@ -18,9 +18,7 @@
     "typecheck": "tsc --noEmit",
     "test": "bunx vitest run",
     "smoke:cli": "bun run test/smoke/opencode-cli.smoke.ts",
-    "build": "tsc --noEmit",
-    "lint": "eslint src --ext .ts",
-    "lint:fix": "eslint src --ext .ts --fix"
+    "build": "tsc --noEmit"
   },
   "keywords": [
     "opencode",
@@ -37,14 +35,7 @@
   "author": "chisaato",
   "license": "MIT",
   "dependencies": {
-    "@opencode/plugin": "2.0.16"
-  },
-  "devDependencies": {
-    "@types/bun": "latest",
-    "@types/node": "^25.6.0",
-    "eslint": "^10.2.1",
-    "typescript": "^6.0.3",
-    "vitest": "^4.1.5"
+    "@opencode/plugin": "^2.6.7"
   },
   "publishConfig": {
     "access": "public",

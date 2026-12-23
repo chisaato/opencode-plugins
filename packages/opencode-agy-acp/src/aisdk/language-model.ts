@@ -1,8 +1,13 @@
+import path from "node:path";
+import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
 import type { AgyAccountStore, ResolvedAgyAccount } from "../accounts/index.ts";
 import type { AgyAcpClient } from "../acp/client.ts";
 import type { AgySessionPool } from "../acp/pool.ts";
 import type { AgyTurnUsage } from "../acp/protocol.ts";
 import type { QuestionToolBridge } from "../acp/question-bridge.ts";
+import type { AgySessionBindingStore } from "../acp/session-map.ts";
+import { planStatefulAgyTurn, ROTATED_HISTORY_URI } from "../acp/session-sync.ts";
+import type { SessionTracker } from "../acp/session-tracker.ts";
 import type { AgyStepsStore } from "../steps/index.ts";
 import {
   ACCOUNT_HEADER,
@@ -13,6 +18,7 @@ import {
   SESSION_HEADER,
   THOUGHT_LEVEL_HEADER,
 } from "../constants.ts";
+import { packAgyPromptFrame } from "./frame-budget.ts";
 import { extractAgyPromptFromV3 } from "./prompt.ts";
 import { createAgyStreamBridge } from "./stream.ts";
 import type {
@@ -26,6 +32,8 @@ export interface AgyLanguageModelDeps {
   pool: AgySessionPool;
   accountStore: AgyAccountStore;
   defaultDirectory: string;
+  bindingStore?: AgySessionBindingStore;
+  sessionTracker?: SessionTracker;
   stepsStore?: AgyStepsStore;
   questionBridge: QuestionToolBridge;
   onActiveTurnCompleted?: (info: {
@@ -130,13 +138,33 @@ export class AgyLanguageModel {
     const isolated = kind !== "primary";
     const account = this.deps.accountStore.resolveAccount(requestedAccountId);
 
-    const { systemPrompt, userBlocks, priorHistoryText } = extractAgyPromptFromV3(options.prompt);
+    const offloadDir = (this.deps.accountStore as { stateDir?: string }).stateDir
+      ? path.join((this.deps.accountStore as { stateDir: string }).stateDir, "attachments-offload")
+      : undefined;
+
+    const { systemPrompt, userBlocks: extractedBlocks, priorHistoryText } = extractAgyPromptFromV3(
+      options.prompt,
+      {
+        kind,
+        cwd: directory,
+        accountHome: account.home,
+        // 仅在主交互会话中落盘非图片附件引导 read_file，避免在 title/compaction 等辅助请求中诱导工具调用
+        offloadUnsupportedAttachments: !isolated,
+        ...(offloadDir && !isolated ? { offloadDir } : {}),
+      },
+    );
+    const userBlocks: ContentBlock[] =
+      isolated && extractedBlocks.length === 0 && priorHistoryText
+        ? [{ type: "text", text: priorHistoryText }]
+        : extractedBlocks;
 
     let cancelled = false;
     const turnAbort = new AbortController();
     let activeClient: AgyAcpClient | null = null;
     const modelId = this.modelId;
     const pool = this.deps.pool;
+    const bindingStore = this.deps.bindingStore;
+    const sessionTracker = this.deps.sessionTracker;
     const questionBridge = this.deps.questionBridge;
     let cancelStream: (() => void) | undefined;
 
@@ -149,9 +177,9 @@ export class AgyLanguageModel {
           if (open && !cancelled) controller.enqueue(part);
         };
         const stepsStore = this.deps.stepsStore;
-        const bridge = createAgyStreamBridge(
-          enqueuePart,
-          stepsStore
+        const bridge = createAgyStreamBridge(enqueuePart, {
+          cwd: directory,
+          ...(stepsStore
             ? {
                 onStepsUpdate: (steps, callId) => {
                   stepsStore.recordUpdate({
@@ -164,12 +192,13 @@ export class AgyLanguageModel {
                   });
                 },
               }
-            : undefined,
-        );
+            : {}),
+        });
         const bridgeCallbacks = {
-           onTextChunk: (text: string) => bridge.onTextChunk(text),
-           onThoughtChunk: (text: string) => bridge.onThoughtChunk(text),
-           onToolCallEvent: (event: import("../acp/protocol.ts").AgyToolCallEvent) => bridge.onToolCallEvent(event),
+          onTextChunk: (text: string) => bridge.onTextChunk(text),
+          onThoughtChunk: (text: string) => bridge.onThoughtChunk(text),
+          onToolCallEvent: (event: import("../acp/protocol.ts").AgyToolCallEvent) =>
+            bridge.onToolCallEvent(event),
         };
         const finishOnce = (stopReason: string, usage?: AgyTurnUsage): void => {
           if (!open) return;
@@ -217,9 +246,9 @@ export class AgyLanguageModel {
             isolated,
           });
         };
-        // Core continues after executing a local question tool. AGY has already
-        // consumed its answer on this stream; there is no new user prompt to send.
-        if (userBlocks.length === 0) {
+        // Core continues after executing a local question tool on primary sessions.
+        // AGY has already consumed its answer on this stream; there is no new user prompt to send.
+        if (!isolated && userBlocks.length === 0) {
           finishOnce("end_turn");
           cleanup();
           return;
@@ -235,17 +264,109 @@ export class AgyLanguageModel {
               try {
                 if (cancelled) return;
                 client.setElicitationHandler((params) =>
-                  cancelled ? Promise.resolve({ action: "cancel" }) :
-                    questionBridge.handle(params, enqueuePart, scope, sessionID),
+                  cancelled
+                    ? Promise.resolve({ action: "cancel" })
+                    : questionBridge.handle(params, enqueuePart, scope, sessionID),
                 );
+
+                const existingRecord =
+                  !isolated && sessionID && bindingStore
+                    ? await bindingStore.getRecord(account.id, sessionID, directory)
+                    : undefined;
+                const turnPlan =
+                  !isolated && sessionID && bindingStore
+                    ? planStatefulAgyTurn({
+                        prompt: options.prompt,
+                        systemPrompt,
+                        existingRecord,
+                      })
+                    : undefined;
+
+                if (turnPlan?.rotateSession) {
+                  await (client as { resetSession?: () => Promise<void> }).resetSession?.();
+                }
+
+                const forkInfo =
+                  !isolated && !existingRecord && sessionID
+                    ? sessionTracker?.getForkInfo(sessionID)
+                    : undefined;
+                const parentRecord =
+                  forkInfo && bindingStore
+                    ? await bindingStore.getRecord(account.id, forkInfo.parentSessionID, directory)
+                    : undefined;
+                // 仅当父会话未超前于当前分支历史边界时才启用原生 session/fork，避免将分叉点之后的父会话未来记忆带入子分支
+                const canUseParentFork =
+                  Boolean(parentRecord?.agySessionId) &&
+                  (forkInfo?.boundary == null ||
+                    (parentRecord?.watermarkCount ?? 0) <=
+                      (turnPlan?.nextWatermarkCount ?? Number.POSITIVE_INFINITY));
+                const forkFromSessionId = canUseParentFork
+                  ? parentRecord?.agySessionId
+                  : undefined;
+
                 const res = await client.prompt(userBlocks, {
                   modelId,
                   thoughtLevel,
                   systemPrompt,
                   priorHistoryText,
+                  cwd: directory,
+                  forkFromSessionId,
+                  deferSessionPersistence: Boolean(turnPlan),
+                  buildTurnBlocks: ({ isFreshSession, isForkedSession }) => {
+                    const contextResource = isForkedSession
+                      ? undefined
+                      : isFreshSession
+                        ? turnPlan
+                          ? turnPlan.contextResource
+                          : priorHistoryText
+                            ? { uri: ROTATED_HISTORY_URI, text: priorHistoryText }
+                            : undefined
+                        : turnPlan?.contextResource;
+                    return packAgyPromptFrame({
+                      userBlocks,
+                      contextResource,
+                      systemUpdateText:
+                        isFreshSession || isForkedSession
+                          ? undefined
+                          : turnPlan?.systemUpdateText,
+                      fenceSlashCommands: !isolated,
+                      ...(offloadDir ? { offloadDir } : {}),
+                    });
+                  },
                   callbacks: bridgeCallbacks,
                   abortSignal: turnAbort.signal,
                 });
+
+                if (
+                  !cancelled &&
+                  res.stopReason !== "cancelled" &&
+                  turnPlan &&
+                  sessionID &&
+                  bindingStore
+                ) {
+                  const resolvedAgySessionId =
+                    (res as { sessionId?: string }).sessionId ??
+                    (client as { currentSessionId?: string | null }).currentSessionId ??
+                    existingRecord?.agySessionId;
+                  const wasFreshOrForked = Boolean(
+                    (res as { isFreshSession?: boolean }).isFreshSession ||
+                      (res as { isForkedSession?: boolean }).isForkedSession,
+                  );
+                  if (resolvedAgySessionId) {
+                    await bindingStore.setRecord(account.id, sessionID, directory, {
+                      agySessionId: resolvedAgySessionId,
+                      watermarkCount: turnPlan.nextWatermarkCount,
+                      boundaryFingerprint: turnPlan.nextBoundaryFingerprint,
+                      ...(turnPlan.nextSystemPromptHash
+                        ? { systemPromptHash: turnPlan.nextSystemPromptHash }
+                        : {}),
+                      systemPromptUpdates: wasFreshOrForked ? 0 : turnPlan.nextSystemPromptUpdates,
+                      compactionCount: turnPlan.nextCompactionCount,
+                      pendingOwnTurn: turnPlan.nextPendingOwnTurn,
+                    });
+                  }
+                }
+
                 finishOnce(res.stopReason, res.usage);
                 if (!cancelled && res.stopReason !== "cancelled") {
                   onCompleted();

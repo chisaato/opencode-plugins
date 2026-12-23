@@ -1,14 +1,7 @@
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
+import { isPlainObject, stripUtf8Bom, writePrivateFileAtomic } from "../fs-private.ts";
 import { computeStepCounts, formatStepSummary, normalizeStepStatus } from "./format.ts";
 import type {
   AgySessionStepsRecord,
@@ -71,7 +64,7 @@ function stepsEqual(a: readonly AgyStepItem[], b: readonly AgyStepItem[]): boole
 }
 
 function sanitizeRevision(raw: unknown): AgyStepRevision | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (!isPlainObject(raw)) return null;
   const obj = raw as {
     updatedAt?: unknown;
     callId?: unknown;
@@ -81,7 +74,7 @@ function sanitizeRevision(raw: unknown): AgyStepRevision | null {
   if (!Array.isArray(obj.steps)) return null;
   const steps: AgyStepItem[] = [];
   for (const entry of obj.steps) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (!isPlainObject(entry)) continue;
     const title = typeof (entry as { title?: unknown }).title === "string"
       ? (entry as { title: string }).title.trim()
       : "";
@@ -108,7 +101,7 @@ function sanitizeRevision(raw: unknown): AgyStepRevision | null {
 }
 
 function sanitizeRecord(sessionId: string, raw: unknown): AgySessionStepsRecord | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (!isPlainObject(raw)) return null;
   const obj = raw as {
     directory?: unknown;
     modelId?: unknown;
@@ -121,7 +114,7 @@ function sanitizeRecord(sessionId: string, raw: unknown): AgySessionStepsRecord 
 
   const steps: AgyStepItem[] = [];
   for (const entry of obj.steps) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (!isPlainObject(entry)) continue;
     const title = typeof (entry as { title?: unknown }).title === "string"
       ? (entry as { title: string }).title.trim()
       : "";
@@ -202,25 +195,22 @@ export class AgyStepsStore {
 
     let raw: string;
     try {
-      raw = readFileSync(legacyPath, "utf8");
+      raw = stripUtf8Bom(readFileSync(legacyPath, "utf8"));
     } catch {
       return;
     }
 
     try {
-      const parsed = JSON.parse(raw) as { sessions?: unknown };
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const rawSessions = parsed.sessions;
-        if (rawSessions && typeof rawSessions === "object" && !Array.isArray(rawSessions)) {
-          for (const [rawId, entry] of Object.entries(rawSessions as Record<string, unknown>)) {
-            const sessionId = rawId.trim();
-            if (!sessionId) continue;
-            const sanitized = sanitizeRecord(sessionId, entry);
-            if (!sanitized) continue;
-            const targetPath = this.sessionFilePath(sessionId);
-            if (!existsSync(targetPath)) {
-              this.writeSessionFile(sessionId, sanitized);
-            }
+      const parsed: unknown = JSON.parse(raw);
+      if (isPlainObject(parsed) && isPlainObject(parsed.sessions)) {
+        for (const [rawId, entry] of Object.entries(parsed.sessions)) {
+          const sessionId = rawId.trim();
+          if (!sessionId) continue;
+          const sanitized = sanitizeRecord(sessionId, entry);
+          if (!sanitized) continue;
+          const targetPath = this.sessionFilePath(sessionId);
+          if (!existsSync(targetPath)) {
+            this.writeSessionFile(sessionId, sanitized);
           }
         }
       }
@@ -238,7 +228,7 @@ export class AgyStepsStore {
   private readSessionFile(filePath: string): AgySessionStepsRecord | null {
     let raw: string;
     try {
-      raw = readFileSync(filePath, "utf8");
+      raw = stripUtf8Bom(readFileSync(filePath, "utf8"));
     } catch {
       return null;
     }
@@ -250,11 +240,11 @@ export class AgyStepsStore {
       return null;
     }
 
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    if (!isPlainObject(parsed)) {
       return null;
     }
 
-    const rawSessionId = (parsed as { sessionId?: unknown }).sessionId;
+    const rawSessionId = parsed.sessionId;
     if (typeof rawSessionId !== "string" || !rawSessionId.trim()) {
       return null;
     }
@@ -263,21 +253,8 @@ export class AgyStepsStore {
   }
 
   private writeSessionFile(sessionId: string, record: AgySessionStepsRecord): void {
-    const targetPath = this.sessionFilePath(sessionId);
-    const dir = path.dirname(targetPath);
-    mkdirSync(dir, { recursive: true });
-    const fileName = path.basename(targetPath);
-    const tmpPath = path.join(
-      dir,
-      `.${fileName}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`,
-    );
-    try {
-      writeFileSync(tmpPath, JSON.stringify(record, null, 2), "utf8");
-      renameSync(tmpPath, targetPath);
-    } catch (err) {
-      rmSync(tmpPath, { force: true });
-      throw err;
-    }
+    // 步骤目录与会话快照可能包含私有工作区路径和任务标题，统一收敛为用户私有权限
+    writePrivateFileAtomic(this.sessionFilePath(sessionId), JSON.stringify(record, null, 2));
   }
 
   private listSessionFileNames(): string[] {

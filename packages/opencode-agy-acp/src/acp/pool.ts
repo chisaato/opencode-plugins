@@ -26,6 +26,7 @@ export interface AgySessionPoolOptions {
   ) => AgyLaunchOverrides;
   sessionIdleTtlMs?: number;
   subagentIdleTtlMs?: number;
+  oneshotIdleTtlMs?: number;
   reaperIntervalMs?: number;
 }
 
@@ -43,15 +44,19 @@ interface PoolEntry extends DisposableClient {
 
 const DEFAULT_SESSION_IDLE_TTL_MS = 30 * 60_000;
 const DEFAULT_SUBAGENT_IDLE_TTL_MS = 2 * 60_000;
+const DEFAULT_ONESHOT_IDLE_TTL_MS = 10 * 60_000;
 const DEFAULT_REAPER_INTERVAL_MS = 60_000;
 
 export class AgySessionPool {
   // 按 accountId -> sessionID -> cwd 三层隔离进程，确保切号后不复用旧账号的常驻子进程
   private readonly sessions = new Map<string, Map<string, Map<string, PoolEntry>>>();
+  // 按 accountId 复用常驻轻量 oneshot 客户端服务 title/compaction/generate，避免每次冷启动 agy 二进制
+  private readonly oneshotClients = new Map<string, PoolEntry>();
   private readonly pendingCreations = new Map<string, Promise<PoolEntry>>();
   private readonly activeEphemerals = new Set<DisposableClient>();
   private readonly inFlightDisposals = new Set<Promise<void>>();
   private reaper: NodeJS.Timeout | null = null;
+  private exitHookRegistered = false;
   private closed = false;
   private readonly command: string;
   private readonly bindingStore?: AgySessionBindingStore;
@@ -61,13 +66,31 @@ export class AgySessionPool {
   ) => AgyLaunchOverrides;
   private readonly sessionIdleTtlMs: number;
   private readonly subagentIdleTtlMs: number;
+  private readonly oneshotIdleTtlMs: number;
   private readonly reaperIntervalMs: number;
+
+  private readonly handleProcessExit = (): void => {
+    for (const bySession of this.sessions.values()) {
+      for (const byCwd of bySession.values()) {
+        for (const entry of byCwd.values()) {
+          entry.client.forceKillSync();
+        }
+      }
+    }
+    for (const entry of this.oneshotClients.values()) {
+      entry.client.forceKillSync();
+    }
+    for (const ephemeral of this.activeEphemerals) {
+      ephemeral.client.forceKillSync();
+    }
+  };
 
   constructor(optionsOrCommand: string | AgySessionPoolOptions = {}) {
     if (typeof optionsOrCommand === "string") {
       this.command = optionsOrCommand;
       this.sessionIdleTtlMs = DEFAULT_SESSION_IDLE_TTL_MS;
       this.subagentIdleTtlMs = DEFAULT_SUBAGENT_IDLE_TTL_MS;
+      this.oneshotIdleTtlMs = DEFAULT_ONESHOT_IDLE_TTL_MS;
       this.reaperIntervalMs = DEFAULT_REAPER_INTERVAL_MS;
     } else {
       this.command = optionsOrCommand.command ?? "agy";
@@ -77,12 +100,33 @@ export class AgySessionPool {
         optionsOrCommand.sessionIdleTtlMs ?? DEFAULT_SESSION_IDLE_TTL_MS;
       this.subagentIdleTtlMs =
         optionsOrCommand.subagentIdleTtlMs ?? DEFAULT_SUBAGENT_IDLE_TTL_MS;
+      this.oneshotIdleTtlMs =
+        optionsOrCommand.oneshotIdleTtlMs ?? DEFAULT_ONESHOT_IDLE_TTL_MS;
       this.reaperIntervalMs =
         optionsOrCommand.reaperIntervalMs ?? DEFAULT_REAPER_INTERVAL_MS;
     }
   }
 
+  private ensureExitHook(): void {
+    if (this.exitHookRegistered || this.closed) return;
+    this.exitHookRegistered = true;
+    process.on("exit", this.handleProcessExit);
+  }
+
+  private removeExitHookIfEmpty(): void {
+    if (!this.exitHookRegistered) return;
+    if (
+      this.sessions.size === 0 &&
+      this.oneshotClients.size === 0 &&
+      this.activeEphemerals.size === 0
+    ) {
+      this.exitHookRegistered = false;
+      process.off("exit", this.handleProcessExit);
+    }
+  }
+
   private ensureReaper(): void {
+    this.ensureExitHook();
     if (this.reaper || this.closed) return;
     this.reaper = setInterval(() => {
       const now = Date.now();
@@ -106,9 +150,19 @@ export class AgySessionPool {
           this.sessions.delete(accountId);
         }
       }
-      if (this.sessions.size === 0 && this.reaper) {
+
+      for (const [accountId, oneshot] of this.oneshotClients.entries()) {
+        if (oneshot.activeCount > 0) continue;
+        if (now - oneshot.lastUsedAt > this.oneshotIdleTtlMs || !oneshot.client.isAlive) {
+          this.oneshotClients.delete(accountId);
+          void this.disposeEntry(oneshot);
+        }
+      }
+
+      if (this.sessions.size === 0 && this.oneshotClients.size === 0 && this.reaper) {
         clearInterval(this.reaper);
         this.reaper = null;
+        this.removeExitHookIfEmpty();
       }
     }, this.reaperIntervalMs);
     this.reaper.unref?.();
@@ -129,6 +183,7 @@ export class AgySessionPool {
       }
     })().finally(() => {
       this.inFlightDisposals.delete(task);
+      this.removeExitHookIfEmpty();
     });
     this.inFlightDisposals.add(task);
     return task;
@@ -247,6 +302,43 @@ export class AgySessionPool {
     return task;
   }
 
+  private async runEphemeral<T>(
+    sessionKey: string | undefined,
+    cwd: string,
+    isolated: boolean,
+    isChildSession: boolean,
+    fn: (client: AgyAcpClient) => Promise<T>,
+    account?: ResolvedAgyAccount,
+  ): Promise<T> {
+    const launch =
+      this.prepareLaunch?.(account, {
+        sessionKey,
+        cwd,
+        isolated,
+        isChildSession,
+      }) ?? {};
+    const ephemeral = new AgyAcpClient(cwd, {
+      command: this.command,
+      account,
+      extraArgs: launch.extraArgs,
+      extraEnv: launch.extraEnv,
+      oneshotMode: true,
+    });
+    const ephemeralEntry: DisposableClient = {
+      client: ephemeral,
+      cleanup: launch.cleanup,
+    };
+    this.activeEphemerals.add(ephemeralEntry);
+    this.ensureExitHook();
+    try {
+      return await fn(ephemeral);
+    } finally {
+      if (this.activeEphemerals.delete(ephemeralEntry)) {
+        await this.disposeEntry(ephemeralEntry);
+      }
+    }
+  }
+
   async runInSession<T>(
     sessionKey: string | undefined,
     cwd: string,
@@ -256,39 +348,71 @@ export class AgySessionPool {
     options: { isChildSession?: boolean } = {},
   ): Promise<T> {
     const isChildSession = options.isChildSession ?? false;
+    const accountId = account?.id ?? DEFAULT_ACCOUNT_ID;
 
     if (isolated || !sessionKey) {
       if (this.closed) {
         throw new Error("AgySessionPool is closed");
       }
-      const launch =
-        this.prepareLaunch?.(account, {
-          sessionKey,
-          cwd,
-          isolated,
-          isChildSession,
-        }) ?? {};
-      const ephemeral = new AgyAcpClient(cwd, {
-        command: this.command,
-        account,
-        extraArgs: launch.extraArgs,
-        extraEnv: launch.extraEnv,
-      });
-      const ephemeralEntry: DisposableClient = {
-        client: ephemeral,
-        cleanup: launch.cleanup,
-      };
-      this.activeEphemerals.add(ephemeralEntry);
+
+      // 优先复用当前账号闲置且存活的常驻轻量 oneshot 客户端；若尚不存在则驻留一个，忙时自动并发溢出为临时客户端
+      let oneshot = this.oneshotClients.get(accountId);
+      if (oneshot && !oneshot.client.isAlive && oneshot.activeCount === 0) {
+        this.oneshotClients.delete(accountId);
+        await this.disposeEntry(oneshot);
+        if (this.closed) {
+          throw new Error("AgySessionPool is closed");
+        }
+        // 挂起等待旧进程退出期间，并发请求可能已填充并启用了新 oneshot 槽位，重读避免覆盖泄漏
+        oneshot = this.oneshotClients.get(accountId);
+      }
+
+      if (oneshot && oneshot.activeCount > 0) {
+        return this.runEphemeral(sessionKey, cwd, isolated, isChildSession, fn, account);
+      }
+
+      if (!oneshot) {
+        const launch =
+          this.prepareLaunch?.(account, {
+            sessionKey,
+            cwd,
+            isolated: true,
+            isChildSession,
+          }) ?? {};
+        oneshot = {
+          client: new AgyAcpClient(cwd, {
+            command: this.command,
+            account,
+            extraArgs: launch.extraArgs,
+            extraEnv: launch.extraEnv,
+            oneshotMode: true,
+          }),
+          lastUsedAt: Date.now(),
+          chain: Promise.resolve(),
+          isChildSession: false,
+          activeCount: 0,
+          cleanup: launch.cleanup,
+        };
+        this.oneshotClients.set(accountId, oneshot);
+        this.ensureReaper();
+      }
+
+      const target = oneshot;
+      target.activeCount += 1;
+      target.lastUsedAt = Date.now();
       try {
-        return await fn(ephemeral);
+        return await fn(target.client);
       } finally {
-        if (this.activeEphemerals.delete(ephemeralEntry)) {
-          await this.disposeEntry(ephemeralEntry);
+        target.activeCount = Math.max(0, target.activeCount - 1);
+        target.lastUsedAt = Date.now();
+        // 若本次调用未实际拉起常驻子进程（如纯内存 mock 测试）或子进程已退出，立即回收以免滞留无效槽位
+        if (!target.client.isAlive && this.oneshotClients.get(accountId) === target) {
+          this.oneshotClients.delete(accountId);
+          await this.disposeEntry(target);
         }
       }
     }
 
-    const accountId = account?.id ?? DEFAULT_ACCOUNT_ID;
     const currentEntry = await this.ensurePooledEntry(
       accountId,
       sessionKey,
@@ -389,13 +513,20 @@ export class AgySessionPool {
   }
 
   async closeAccount(accountId: string): Promise<void> {
-    const bySession = this.sessions.get(accountId);
-    if (!bySession) return;
-    this.sessions.delete(accountId);
     const closing: Promise<void>[] = [];
-    for (const byCwd of bySession.values()) {
-      for (const entry of byCwd.values()) {
-        closing.push(this.disposeEntry(entry));
+    const oneshot = this.oneshotClients.get(accountId);
+    if (oneshot) {
+      this.oneshotClients.delete(accountId);
+      closing.push(this.disposeEntry(oneshot));
+    }
+
+    const bySession = this.sessions.get(accountId);
+    if (bySession) {
+      this.sessions.delete(accountId);
+      for (const byCwd of bySession.values()) {
+        for (const entry of byCwd.values()) {
+          closing.push(this.disposeEntry(entry));
+        }
       }
     }
     await Promise.all(closing);
@@ -416,6 +547,10 @@ export class AgySessionPool {
       closing.push(this.disposeEntry(ephemeral));
     }
     this.activeEphemerals.clear();
+    for (const oneshot of this.oneshotClients.values()) {
+      closing.push(this.disposeEntry(oneshot));
+    }
+    this.oneshotClients.clear();
     for (const bySession of this.sessions.values()) {
       for (const byCwd of bySession.values()) {
         for (const entry of byCwd.values()) {
@@ -425,5 +560,6 @@ export class AgySessionPool {
     }
     this.sessions.clear();
     await Promise.all(closing);
+    this.removeExitHookIfEmpty();
   }
 }
