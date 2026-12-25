@@ -97,21 +97,25 @@ export function expandRealHomeTemplate(
   return expanded;
 }
 
-// 默认及相对路径均基于 OpenCode 配置目录向下解析；~ 或绝对路径直接解析为目标目录
+// 默认数据与可同步的配置分离；保留已有自定义相对路径的解析方式。
 export function resolveStorageDir(
   configuredDir?: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string {
   const p = platform === "win32" ? path.win32 : path.posix;
-  const configDir = resolveOpenCodeConfigDir(baseEnv, platform);
   const realHome = resolveRealHome(baseEnv, platform);
   const raw = configuredDir?.trim();
-  if (!raw) {
-    return p.resolve(configDir, DEFAULT_STORAGE_SUBDIR);
+  if (!raw || raw === DEFAULT_STORAGE_SUBDIR) {
+    const win = platform === "win32";
+    const dataHome = namedEnv(baseEnv, win ? "LOCALAPPDATA" : "XDG_DATA_HOME", win).trim();
+    const base = dataHome && p.isAbsolute(dataHome)
+      ? dataHome
+      : win ? p.join(realHome, "AppData", "Local") : p.join(realHome, ".local", "share");
+    return p.join(base, DEFAULT_STORAGE_SUBDIR);
   }
   const expanded = expandRealHomeTemplate(raw, realHome, platform);
-  return p.isAbsolute(expanded) ? p.resolve(expanded) : p.resolve(configDir, expanded);
+  return p.resolve(resolveOpenCodeConfigDir(baseEnv, platform), expanded);
 }
 
 // 兼容保留旧导出名称

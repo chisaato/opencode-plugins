@@ -271,7 +271,7 @@ describe("shadow-gemini hardening, disabled MCP stripping & stale PID sweeping",
       "utf8",
     );
 
-    const defaultRoot = resolveDefaultShadowRoot({ OPENCODE_CONFIG_DIR: storageRoot }, "linux");
+    const defaultRoot = resolveDefaultShadowRoot({ XDG_DATA_HOME: storageRoot }, "linux");
     expect(defaultRoot).toBe(path.join(storageRoot, "opencode-agy-acp", "shadow-homes"));
 
     const shadowDir = prepareShadowGeminiDir(home, { shadowRoot: defaultRoot });

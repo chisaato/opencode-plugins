@@ -45,8 +45,12 @@ describe("accounts env, config & inspect", () => {
     ).toBe("/real/home/my-oc");
 
     expect(resolveStorageDir(undefined, { HOME: "/real/home" }, "linux")).toBe(
-      "/real/home/.config/opencode/opencode-agy-acp",
+      "/real/home/.local/share/opencode-agy-acp",
     );
+    expect(resolveStorageDir("opencode-agy-acp", { XDG_DATA_HOME: "/data", OPENCODE_CONFIG_DIR: "/sync" }, "linux"))
+      .toBe("/data/opencode-agy-acp");
+    expect(resolveStorageDir(undefined, { LOCALAPPDATA: "C:\\Local" }, "win32"))
+      .toBe("C:\\Local\\opencode-agy-acp");
     expect(resolveStorageDir("agy-accounts", { HOME: "/real/home" }, "linux")).toBe(
       "/real/home/.config/opencode/agy-accounts",
     );
@@ -230,7 +234,7 @@ describe("AgyAccountStore", () => {
     });
 
     const initialCfg = store.getConfig();
-    expect(initialCfg.resolvedStorageDir).toBe(path.join(ocConfigDir, "opencode-agy-acp"));
+    expect(initialCfg.resolvedStorageDir).toBe(path.join(realHome, ".local", "share", "opencode-agy-acp"));
 
     const relUpdated = store.updateConfig({
       storageDir: "agy-accounts",
@@ -249,6 +253,7 @@ describe("AgyAccountStore", () => {
     const absUpdated = store.updateConfig({ storageDir: absStorage });
     expect(absUpdated.resolvedStorageDir).toBe(absStorage);
     expect(store.stateFilePath).toBe(path.join(absStorage, "accounts.json"));
+    expect(store.updateConfig({ storageDir: "" }).resolvedStorageDir).toBe(initialCfg.resolvedStorageDir);
   });
 
   it("imports existing token JSON or file path into isolated accounts and rejects default account", () => {

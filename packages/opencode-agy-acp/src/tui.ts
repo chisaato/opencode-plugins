@@ -77,7 +77,7 @@ async function showConfigDialog(
     if (choice === "cfg:dir") {
       const nextDir = await ctx.ui.dialog.prompt({
         title: "设置账号存储路径",
-        description: `留空或填 ${DEFAULT_STORAGE_SUBDIR} 恢复默认；相对路径将基于 OpenCode 配置目录 (${cfg.opencodeConfigDir}) 解析。`,
+        description: `留空或填 ${DEFAULT_STORAGE_SUBDIR} 使用本机数据目录；其他相对路径以 ${cfg.opencodeConfigDir} 为起点。`,
         placeholder: DEFAULT_STORAGE_SUBDIR,
         value: cfg.storageDir,
       });

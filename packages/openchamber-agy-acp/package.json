@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@misakacloud/openchamber-agy-acp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "OpenChamber companion extension for managing isolated Antigravity (agy) ACP accounts",
   "type": "module",
   "files": [

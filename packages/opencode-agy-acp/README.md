@@ -47,8 +47,8 @@ bun install
       "package": "/path/to/opencode-plugins/packages/opencode-agy-acp",
       "options": {
         "debug": true,
-        // 不写绝对路径时，从 OpenCode 自身配置目录往下算（默认为 opencode-agy-acp）
-        "storageDir": "agy-accounts",
+        // 可选：省略时使用本机数据目录
+        "storageDir": "~/agy-accounts",
         // 可选：仅当真实 HOME 下存在对应工具目录时自动探测回填（默认 true）
         "autoDetectExistingToolHomes": true,
         // 可选：额外回填的任意环境变量，支持 ~ 或 ${REAL_HOME} 展开为真实 HOME
@@ -75,7 +75,8 @@ bun install
 
 - **隔离原理**：默认 `System Default` 直接复用本机当前已登录的 AGY 账号（不修改 `HOME`），从第 2 个添加的隔离账号起使用独立 `HOME` + `SSH_CONNECTION="127.0.0.1 0 127.0.0.1 0"` 写入独立目录下的 `antigravity-oauth-token`。
 - **动态环境变量回填**：不再硬编码强制注入固定的工具目录；默认仅当真实 `HOME` 下对应工具目录实际存在且父环境未设置时才回填（可通过 `autoDetectExistingToolHomes: false` 关闭），并支持通过 `env` 配置补充或覆盖你本机特有的任意环境变量。
-- **存储路径规则**：共享配置保存在 `<OpenCode配置目录>/opencode-agy-acp.json`。`storageDir` 未填写或为相对路径时，从 OpenCode 配置目录（`OPENCODE_CONFIG_DIR` > `XDG_CONFIG_HOME/opencode` > `~/.config/opencode`）往下算，默认为 `<OpenCode配置目录>/opencode-agy-acp`；填写 `~/...` 或绝对路径则直接定位到对应目录（也可通过 `OPENCODE_AGY_STORAGE_DIR` 覆盖）。
+- **本机数据**：共享配置仍在 `<OpenCode配置目录>/opencode-agy-acp.json`。`storageDir` 留空或为 `opencode-agy-acp` 时，账号、用量、会话步骤和附件默认存入 `$XDG_DATA_HOME/opencode-agy-acp`（通常为 `~/.local/share/opencode-agy-acp`），Windows 使用 `%LOCALAPPDATA%\opencode-agy-acp`。其他相对路径仍基于 OpenCode 配置目录；支持 `~/...`、绝对路径和 `OPENCODE_AGY_STORAGE_DIR` 覆盖。
+- **旧版迁移**：不会自动搬动同步目录中的凭据。停止使用 agy 后，将 `<OpenCode配置目录>/opencode-agy-acp/` 的内容复制到本机数据目录，不要覆盖已有账号。将新 `accounts.json` 中指向旧目录下 `accounts/` 的 `home` 改为新路径，保留自定义外部路径。逐台确认账号可用后再清理旧目录，避免同步删除其他机器的数据。
 - **登录与授权**：支持两种方式——在 OpenCode 连接或 OpenChamber **AGY 账号**页通过 `agy acp --login` 发起 Google OIDC 授权并尝试打开浏览器完成回调（`auto` / `oidc` 模式），或选择仅绑定并复制隔离环境变量的 `agy acp --login` 命令在终端手动执行（`bind` 模式）。
 
 四端入口共享同一份配置与账号状态：

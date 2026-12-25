@@ -714,10 +714,10 @@ if (root) {
   });
 
   const storageDirField: TextFieldHandle = mountTextField(storageDirWrap, {
-    label: "账号存储路径（默认相对 OpenCode 配置目录）",
+    label: "账号存储路径",
     value: storageDirDraft,
     placeholder: "opencode-agy-acp（或填写绝对路径 / ~/...）",
-    helper: "不填绝对路径时，从 OpenCode 自身配置目录往下计算。",
+    helper: "留空或填 opencode-agy-acp 使用本机数据目录。其他相对路径以 OpenCode 配置目录为起点。",
     mono: true,
     onChange: (val) => {
       storageDirDraft = val;
